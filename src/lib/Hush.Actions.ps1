@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     Hush.Actions.ps1
     Privileged action implementations and dispatch.
@@ -61,13 +61,28 @@ function Invoke-HushKillProcess {
             $targetTreePids[[int]$proc.ProcessId] = @($treePids | Select-Object -Unique)
         }
 
+        $visibleSet = New-Object 'System.Collections.Generic.HashSet[int]'
         foreach ($visiblePid in @($windowProbe.VisiblePids)) {
-            foreach ($tree in @($targetTreePids.GetEnumerator())) {
-                $treePids = @($tree.Value)
-                if (@($treePids | Where-Object { [int]$_ -eq [int]$visiblePid }).Count -eq 0) { continue }
-                foreach ($treePid in $treePids) { [void]$visibleTreePids.Add([int]$treePid) }
-            }
+            [void]$visibleSet.Add([int]$visiblePid)
         }
+
+        foreach ($tree in @($targetTreePids.GetEnumerator())) {
+            $treePids = @($tree.Value)
+            $hasVisible = $false
+            foreach ($treePid in $treePids) {
+                if ($visibleSet.Contains([int]$treePid)) {
+                    $hasVisible = $true
+                    break
+                }
+            }
+            if (-not $hasVisible) { continue }
+            foreach ($treePid in $treePids) { [void]$visibleTreePids.Add([int]$treePid) }
+        }
+    }
+
+    $procNameById = @{}
+    foreach ($p in $(if ($allProcs.Count -gt 0) { $allProcs } else { $procs })) {
+        $procNameById[[int]$p.ProcessId] = [string]$p.Name
     }
 
     foreach ($proc in $procs) {
@@ -85,8 +100,8 @@ function Invoke-HushKillProcess {
         }
 
         foreach ($procId in $pids) {
-            $liveProc = Get-Process -Id $procId -ErrorAction SilentlyContinue
-            if ($liveProc -and (Test-HushProtectedProcess -Name $liveProc.ProcessName)) { continue }
+            $procName = if ($procNameById.ContainsKey([int]$procId)) { $procNameById[[int]$procId] } else { $null }
+            if ($procName -and (Test-HushProtectedProcess -Name $procName)) { continue }
             if ($Context.Preview) {
                 $results += New-HushResult 'killProcess' "$name (pid $procId)" 'Preview' 'would stop (non-reversible)'
             } else {
@@ -235,16 +250,23 @@ function Invoke-HushRemoveAutostart {
                         $results += New-HushResult 'removeAutostart' $item.FullName 'Preview' 'would remove Startup item'
                         continue
                     }
+                    $backupFile = $null
                     try {
                         $backupFile = Backup-HushAutostart @{ kind = 'startupFolder'; originalPath = $item.FullName; fileName = $item.Name }
                         $backupDir = Split-Path -Parent $backupFile
-                        Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $backupDir $item.Name) -Force
+                        Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $backupDir $item.Name) -Force -ErrorAction Stop
                         Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
                         if (Test-HushProp $Context 'DefinitionName') {
                             Add-HushAutostartChange -DefinitionName $Context.DefinitionName -ActionId $Action.id -Target $item.FullName -BackupFile $backupFile
                         }
                         $results += New-HushResult 'removeAutostart' $item.FullName 'Applied' 'Startup item removed (backed up)'
                     } catch {
+                        if ($backupFile -and (Test-Path -LiteralPath $backupFile)) {
+                            $backupPayload = Join-Path (Split-Path -Parent $backupFile) $item.Name
+                            if (-not (Test-Path -LiteralPath $backupPayload)) {
+                                Remove-Item -LiteralPath $backupFile -Force -ErrorAction SilentlyContinue
+                            }
+                        }
                         $results += New-HushResult 'removeAutostart' $item.FullName 'Error' $_.Exception.Message
                     }
                 }
@@ -253,8 +275,8 @@ function Invoke-HushRemoveAutostart {
         'scheduledTask' {
             $disableOnly = ((Test-HushProp $Action 'disableOnly') -and $Action.disableOnly)
             $taskPath = [string]$Action.taskPath
-            foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
-                        $_.TaskName -like $pattern -and $_.TaskPath -eq $taskPath
+            foreach ($task in @(Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue | Where-Object {
+                        $_.TaskName -like $pattern
                     })) {
                 $full = "$($task.TaskPath)$($task.TaskName)"
                 if (Test-HushProtectedScheduledTask -Name $task.TaskName) {
@@ -271,7 +293,10 @@ function Invoke-HushRemoveAutostart {
                     continue
                 }
                 try {
-                    $xml = Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction SilentlyContinue
+                    $xml = Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
+                    if ([string]::IsNullOrWhiteSpace([string]$xml)) {
+                        throw 'Export-ScheduledTask returned empty XML; refusing to modify task without a valid backup.'
+                    }
                     $backupFile = Backup-HushAutostart @{ kind='scheduledTask'; taskName=$task.TaskName; taskPath=$task.TaskPath;
                         disableOnly=$disableOnly; xml="$xml"
                     }

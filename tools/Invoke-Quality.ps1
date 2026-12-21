@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 #Requires -Modules @{ ModuleName = 'PSScriptAnalyzer'; ModuleVersion = '1.25.0' }
 #Requires -Modules @{ ModuleName = 'Pester'; RequiredVersion = '5.8.0' }
 
@@ -13,7 +13,7 @@ $settingsPath = Join-Path $projectRoot 'PSScriptAnalyzerSettings.psd1'
 $powershellFiles = @(Get-ChildItem -Path $projectRoot -Recurse -File |
         Where-Object { $_.Extension -in @('.ps1', '.psd1', '.psm1') })
 $failures = New-Object System.Collections.Generic.List[string]
-$utf8NoBom = New-Object System.Text.UTF8Encoding($true)
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 foreach ($file in $powershellFiles) {
     $source = [System.IO.File]::ReadAllText($file.FullName)

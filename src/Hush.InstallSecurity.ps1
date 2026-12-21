@@ -119,14 +119,12 @@ function Protect-HushInstallTree {
         '*S-1-5-19:RX',
         '*S-1-5-32-545:X') 'secure install root'
 
-    Invoke-HushIcacls @($Bin, '/reset', '/T', '/C') 'reset executable directory ACLs'
     Invoke-HushIcacls @($Bin, '/inheritance:r', '/grant:r',
         '*S-1-5-18:(OI)(CI)F',
         '*S-1-5-32-544:(OI)(CI)F',
         '*S-1-5-19:(OI)(CI)RX',
         '*S-1-5-32-545:(OI)(CI)RX', '/T', '/C') 'secure executable directory'
 
-    Invoke-HushIcacls @($Cache, '/reset', '/T', '/C') 'reset cache directory ACLs'
     Invoke-HushIcacls @($Cache, '/inheritance:r', '/grant:r',
         '*S-1-5-18:(OI)(CI)F',
         '*S-1-5-32-544:(OI)(CI)F',
@@ -135,13 +133,11 @@ function Protect-HushInstallTree {
     # LOCAL SERVICE needs to append/rotate fetch telemetry, but must not read the
     # recovery backups. Keep the two directories separate so this grant cannot
     # reach autostart payloads or journaled state.
-    Invoke-HushIcacls @($Logs, '/reset', '/T', '/C') 'reset log directory ACLs'
     Invoke-HushIcacls @($Logs, '/inheritance:r', '/grant:r',
         '*S-1-5-18:(OI)(CI)F',
         '*S-1-5-32-544:(OI)(CI)F',
         '*S-1-5-19:(OI)(CI)M', '/T', '/C') 'secure log directory'
     foreach ($privateDir in @($Backups)) {
-        Invoke-HushIcacls @($privateDir, '/reset', '/T', '/C') "reset private directory '$privateDir' ACLs"
         Invoke-HushIcacls @($privateDir, '/inheritance:r', '/grant:r',
             '*S-1-5-18:(OI)(CI)F',
             '*S-1-5-32-544:(OI)(CI)F', '/T', '/C') "secure private directory '$privateDir'"
