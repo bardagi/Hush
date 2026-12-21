@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Invoke-Hush.ps1   (ENFORCER)
 

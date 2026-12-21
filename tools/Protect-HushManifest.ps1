@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Protect-HushManifest.ps1 — (re)build and sign the catalog after editing definitions.
 

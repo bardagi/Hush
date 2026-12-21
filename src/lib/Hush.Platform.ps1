@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Hush.Platform.ps1
     Windows process, session, and target discovery helpers.

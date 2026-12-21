@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Hush.Core.ps1
     Core paths, persistence, logging, and cryptographic helpers.

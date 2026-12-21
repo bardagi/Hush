@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Hush.TargetPolicy.ps1
     Input validation and non-overridable target guardrails.

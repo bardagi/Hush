@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Hush.Actions.ps1
     Privileged action implementations and dispatch.
