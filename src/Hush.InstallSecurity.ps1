@@ -82,7 +82,12 @@ function Assert-HushInstallTreeSafe {
     foreach ($itemPath in @($Root) + @(Get-ChildItem -LiteralPath $Root -Force -Recurse -ErrorAction Stop | ForEach-Object FullName)) {
         $acl = Get-Acl -LiteralPath $itemPath -ErrorAction Stop
         $owner = ConvertTo-HushSecurityIdentifier -Identity $acl.Owner
-        if ($allowedOwners -notcontains $owner) {
+        # Fetcher-created files are expected on upgrade. Only its two writable
+        # subtrees may contain LOCAL SERVICE-owned descendants.
+        $fetcherFile = $owner -eq 'S-1-5-19' -and (
+            $itemPath.StartsWith("$rootFull\cache\", [StringComparison]::OrdinalIgnoreCase) -or
+            $itemPath.StartsWith("$rootFull\logs\", [StringComparison]::OrdinalIgnoreCase))
+        if (-not $fetcherFile -and $allowedOwners -notcontains $owner) {
             throw "Install tree item '$itemPath' has unsafe owner '$($acl.Owner)'. Remove it and retry."
         }
         foreach ($ace in @($acl.Access | Where-Object { -not $_.IsInherited })) {

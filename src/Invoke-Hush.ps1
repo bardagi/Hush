@@ -24,6 +24,7 @@ param(
 # A definition-targeted request is always a dry run. This prevents a caller from
 # accidentally applying a disabled definition merely by supplying its preview target.
 if ($PreviewDefinition) { $Preview = $true }
+if ($Preview -and ($RollbackAll -or $RollbackDefinition)) { throw 'Preview cannot restore changes.' }
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -162,32 +163,34 @@ try {
 
     foreach ($name in $enabled) {
         if (-not $byName.ContainsKey($name)) {
+            if ($Preview) { throw "Enabled '$name' is not in the signed catalog — ignored." }
             Write-HushLog -Level Warning -Component 'enforce' -Message "Enabled '$name' is not in the signed catalog — ignored."
             continue
         }
         $entry = $byName[$name]
         $defPath = Join-Path $catalog.Root $entry.file
-        if (-not (Test-Path $defPath)) {
-            Write-HushLog -Level Warning -Component 'enforce' -Message "'$name' not cached yet — will apply after next fetch."
+        # Parse only the buffer checked against the signed manifest.
+        $defBytes = Get-HushVerifiedBytes -Path $defPath -Sha256 $entry.sha256
+        if ($null -eq $defBytes) {
+            $message = "'$name' cache file missing or hash mismatch."
+            if ($Preview) { throw $message }
+            Write-HushLog -Level Warning -Component 'enforce' -Message $message
             continue
         }
-        # Re-hash the cached file against the (signed) manifest entry.
-        $hash = Get-HushFileSha256Hex -Path $defPath
-        if ($hash -ne $entry.sha256.ToLowerInvariant()) {
-            Write-HushLog -Level Warning -Component 'enforce' -Message "'$name' cache hash mismatch vs signed manifest — skipped."
-            continue
-        }
-        $def = Read-HushJson -Path $defPath
+        $def = ConvertFrom-HushDefinitionBytes -Bytes $defBytes
         $valid = Test-HushDefinition -Def $def
         if (-not $valid.Ok) {
+            if ($Preview) { throw "'$name' failed schema re-check — $($valid.Errors -join '; ') — skipped." }
             Write-HushLog -Level Warning -Component 'enforce' -Message "'$name' failed schema re-check — $($valid.Errors -join '; ') — skipped."
             continue
         }
         if (-not (Test-HushManifestDefinitionMatch -Entry $entry -Definition $def)) {
+            if ($Preview) { throw "'$name' manifest metadata mismatch — skipped." }
             Write-HushLog -Level Warning -Component 'enforce' -Message "'$name' manifest metadata mismatch — skipped."
             continue
         }
         if ($applied.ContainsKey($name) -and ($def.definitionVersion -lt $applied[$name])) {
+            if ($Preview) { throw "'$name' rollback blocked (v$($def.definitionVersion) < applied v$($applied[$name])) — skipped." }
             Write-HushLog -Level Warning -Component 'enforce' -Message "'$name' rollback blocked (v$($def.definitionVersion) < applied v$($applied[$name])) — skipped."
             continue
         }
@@ -255,6 +258,7 @@ try {
     }
     Exit-HushCatalogLock -Lock $catalogLock
     Write-HushLog -Level Error -Component 'enforce' -Message "Enforce aborted: $($_.Exception.Message)"
-    $allResults
+    if ($Preview) { New-HushResult 'preview' $PreviewDefinition 'Error' $_.Exception.Message }
+    else { $allResults }
     exit 1
 }

@@ -178,7 +178,7 @@ namespace Hush.WindowProbe
         private static int[] GetVisibleWindowProcessIds()
         {
             var ids = new HashSet<int>();
-            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            bool complete = EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
             {
                 if (!IsWindowVisible(hWnd))
                 {
@@ -186,14 +186,19 @@ namespace Hush.WindowProbe
                 }
 
                 uint processId;
-                GetWindowThreadProcessId(hWnd, out processId);
-                if (processId != 0)
+                if (GetWindowThreadProcessId(hWnd, out processId) == 0 || processId == 0)
                 {
-                    ids.Add((int)processId);
+                    return false;
                 }
+                ids.Add((int)processId);
 
                 return true;
             }, IntPtr.Zero);
+
+            if (!complete)
+            {
+                throw new InvalidOperationException("Window enumeration incomplete.");
+            }
 
             var result = new int[ids.Count];
             ids.CopyTo(result);

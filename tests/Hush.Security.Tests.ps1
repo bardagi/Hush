@@ -88,6 +88,22 @@ Describe 'Installer tree trust boundary' {
         { Assert-HushInstallTreeSafe -Root $script:InstallRoot } | Should -Throw '*unknown principal*'
     }
 
+    It 'accepts fetcher-owned output on upgrade while rejecting it in bin' {
+        Mock Get-Acl {
+            $sid = if ($LiteralPath -like '*.test') { 'S-1-5-19' } else { 'S-1-5-18' }
+            [pscustomobject]@{ Owner = [Security.Principal.SecurityIdentifier]::new($sid); Access = @() }
+        }
+        foreach ($folder in 'logs', 'cache', 'bin') {
+            New-Item -ItemType Directory -Path (Join-Path $script:InstallRoot $folder) | Out-Null
+        }
+        foreach ($folder in 'logs', 'cache') {
+            New-Item -ItemType File -Path (Join-Path $script:InstallRoot "$folder\output.test") | Out-Null
+        }
+        { Assert-HushInstallTreeSafe -Root $script:InstallRoot } | Should -Not -Throw
+        New-Item -ItemType File -Path (Join-Path $script:InstallRoot 'bin\output.test') | Out-Null
+        { Assert-HushInstallTreeSafe -Root $script:InstallRoot } | Should -Throw '*unsafe owner*'
+    }
+
     It 'rejects a reparse point in the installation tree' {
         $target = Join-Path $script:InstallParent 'outside'
         New-Item -ItemType Directory -Path $target -Force | Out-Null

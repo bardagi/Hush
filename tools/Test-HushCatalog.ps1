@@ -47,10 +47,9 @@ if (-not (Test-HushSignature -Data $manifestBytes -Signature $signature -PublicK
 foreach ($entry in @($manifest.definitions)) {
     $path = Join-Path $DefinitionsDir $entry.file
     if (-not (Test-Path -LiteralPath $path)) { throw "Missing definition file: $($entry.file)" }
-    if ((Get-HushFileSha256Hex -Path $path) -ne $entry.sha256.ToLowerInvariant()) {
-        throw "Hash mismatch: $($entry.file)"
-    }
-    $definition = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    $bytes = Get-HushVerifiedBytes -Path $path -Sha256 $entry.sha256
+    if ($null -eq $bytes) { throw "Hash mismatch: $($entry.file)" }
+    $definition = ConvertFrom-HushDefinitionBytes -Bytes $bytes
     $valid = Test-HushDefinition -Def $definition
     if (-not $valid.Ok) { throw "$($entry.file): schema/guardrail invalid — $($valid.Errors -join '; ')" }
     if (-not (Test-HushManifestDefinitionMatch -Entry $entry -Definition $definition)) {

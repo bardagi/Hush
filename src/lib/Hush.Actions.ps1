@@ -20,8 +20,16 @@ function Invoke-HushKillProcess {
         return , (New-HushResult 'killProcess' $name 'Excluded' 'local exclusion')
     }
 
-    $safeName = $name.Replace("'", "''")
-    $procs = @(Get-CimInstance Win32_Process -Filter "Name = '$safeName'" -ErrorAction SilentlyContinue)
+    $killTree = ((Test-HushProp $Action 'killTree') -and $Action.killTree)
+    if ($killTree) {
+        # Use one consistent snapshot for root matching, names and ancestry.
+        $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        $procs = @($allProcs | Where-Object { $_.Name -eq $name })
+    } else {
+        $safeName = $name.Replace("'", "''")
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name = '$safeName'" -ErrorAction Stop)
+        $allProcs = $procs
+    }
 
     # Optional narrowing by publisher company or executable path (@() keeps it an array).
     if ((Test-HushProp $Action.match 'company') -and $Action.match.company) {
@@ -38,78 +46,58 @@ function Invoke-HushKillProcess {
         return , (New-HushResult 'killProcess' $name 'Skipped' 'no matching process running')
     }
 
-    $killTree = ((Test-HushProp $Action 'killTree') -and $Action.killTree)
-    $allProcs = if ($killTree) { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue) } else { @() }
+    $byId = @{}
+    foreach ($p in $allProcs) { $byId[[int]$p.ProcessId] = $p }
+    if ($killTree) { $children = Get-HushChildIndex -AllProcs $allProcs }
+    $trees = @{}
+    foreach ($proc in $procs) {
+        $rootId = [int]$proc.ProcessId
+        $trees[$rootId] = @($rootId)
+        if ($killTree) {
+            $trees[$rootId] += @(Get-HushDescendantPids -ParentId $rootId -ChildrenByParent $children)
+        }
+    }
 
-    $backgroundOnly = ((Test-HushProp $Action 'backgroundOnly') -and $Action.backgroundOnly)
     $visibleTreePids = New-Object 'System.Collections.Generic.HashSet[int]'
-    $targetTreePids = @{}
-    if ($backgroundOnly) {
-        if (-not $killTree) { $allProcs = @($procs) }
-        $sessionIds = @($procs | ForEach-Object { $_.SessionId } | Select-Object -Unique)
-        if (@($sessionIds | Where-Object { $_ -ge 0 }).Count -eq 0) {
+    if ((Test-HushProp $Action 'backgroundOnly') -and $Action.backgroundOnly) {
+        $sessionIds = @($trees.Values | ForEach-Object {
+                foreach ($id in $_) { $byId[$id].SessionId }
+            } | Select-Object -Unique)
+        if (!$sessionIds -or @($sessionIds | Where-Object { $null -eq $_ -or $_ -lt 0 }).Count) {
             return , (New-HushResult 'killProcess' $name 'Skipped' 'background-only check unavailable; fail-closed')
         }
         $windowProbe = Get-HushVisibleWindowPids -SessionIds $sessionIds
         if (-not $windowProbe.Available) {
             return , (New-HushResult 'killProcess' $name 'Skipped' 'background-only check unavailable; fail-closed')
         }
-
-        foreach ($proc in $procs) {
-            $treePids = @($proc.ProcessId)
-            if ($killTree) { $treePids += @(Get-HushDescendantPids -ParentId $proc.ProcessId -AllProcs $allProcs) }
-            $targetTreePids[[int]$proc.ProcessId] = @($treePids | Select-Object -Unique)
-        }
-
-        $visibleSet = New-Object 'System.Collections.Generic.HashSet[int]'
-        foreach ($visiblePid in @($windowProbe.VisiblePids)) {
-            [void]$visibleSet.Add([int]$visiblePid)
-        }
-
-        foreach ($tree in @($targetTreePids.GetEnumerator())) {
-            $treePids = @($tree.Value)
-            $hasVisible = $false
-            foreach ($treePid in $treePids) {
-                if ($visibleSet.Contains([int]$treePid)) {
-                    $hasVisible = $true
-                    break
-                }
-            }
-            if (-not $hasVisible) { continue }
-            foreach ($treePid in $treePids) { [void]$visibleTreePids.Add([int]$treePid) }
+        # Mark complete visible trees before processing any nested matches.
+        $visible = New-Object 'System.Collections.Generic.HashSet[int]'
+        foreach ($id in $windowProbe.VisiblePids) { [void]$visible.Add([int]$id) }
+        foreach ($tree in $trees.Values) {
+            if ($visible.Overlaps([int[]]$tree)) { $visibleTreePids.UnionWith([int[]]$tree) }
         }
     }
 
-    $procNameById = @{}
-    foreach ($p in $(if ($allProcs.Count -gt 0) { $allProcs } else { $procs })) {
-        $procNameById[[int]$p.ProcessId] = [string]$p.Name
-    }
-
+    $handled = New-Object 'System.Collections.Generic.HashSet[int]'
     foreach ($proc in $procs) {
-        $pids = if ($backgroundOnly) {
-            @($targetTreePids[[int]$proc.ProcessId])
-        } else {
-            $candidatePids = @($proc.ProcessId)
-            if ($killTree) { $candidatePids += @(Get-HushDescendantPids -ParentId $proc.ProcessId -AllProcs $allProcs) }
-            @($candidatePids | Select-Object -Unique)
-        }
-
-        if ($backgroundOnly -and @($pids | Where-Object { $visibleTreePids.Contains([int]$_) }).Count -gt 0) {
-            $results += New-HushResult 'killProcess' "$name (pid $($proc.ProcessId))" 'Skipped' 'visible window in process tree'
-            continue
-        }
-
-        foreach ($procId in $pids) {
-            $procName = if ($procNameById.ContainsKey([int]$procId)) { $procNameById[[int]$procId] } else { $null }
-            if ($procName -and (Test-HushProtectedProcess -Name $procName)) { continue }
-            if ($Context.Preview) {
-                $results += New-HushResult 'killProcess' "$name (pid $procId)" 'Preview' 'would stop (non-reversible)'
+        foreach ($procId in $trees[[int]$proc.ProcessId]) {
+            if (-not $handled.Add($procId)) { continue }
+            $procName = [string]$byId[$procId].Name
+            $target = "$procName (pid $procId)"
+            if (!$procName -or (Test-HushProtectedProcess -Name $procName)) {
+                $results += New-HushResult 'killProcess' $target 'Blocked' 'protected or unknown process'
+            } elseif (Test-HushExcluded -Type process -Name $procName -Exclusions $Context.Exclusions) {
+                $results += New-HushResult 'killProcess' $target 'Excluded' 'local exclusion'
+            } elseif ($visibleTreePids.Contains($procId)) {
+                $results += New-HushResult 'killProcess' $target 'Skipped' 'visible window in process tree'
+            } elseif ($Context.Preview) {
+                $results += New-HushResult 'killProcess' $target 'Preview' 'would stop (non-reversible)'
             } else {
                 try {
                     Stop-Process -Id $procId -Force -ErrorAction Stop
-                    $results += New-HushResult 'killProcess' "$name (pid $procId)" 'Applied' 'stopped'
+                    $results += New-HushResult 'killProcess' $target 'Applied' 'stopped'
                 } catch {
-                    $results += New-HushResult 'killProcess' "$name (pid $procId)" 'Error' $_.Exception.Message
+                    $results += New-HushResult 'killProcess' $target 'Error' $_.Exception.Message
                 }
             }
         }
@@ -228,10 +216,9 @@ function Invoke-HushRemoveAutostart {
                             valueKind =$key.GetValueKind($valName).ToString();
                             valueData =$key.GetValue($valName, $null, 'DoNotExpandEnvironmentNames')
                         }
+                        $change = Initialize-HushAutostartChange -DefinitionName $Context.DefinitionName -ActionId $Action.id -Target "$keyPath\$valName" -BackupFile $backupFile
                         Remove-ItemProperty -LiteralPath $keyPath -Name $valName -Force -ErrorAction Stop
-                        if (Test-HushProp $Context 'DefinitionName') {
-                            Add-HushAutostartChange -DefinitionName $Context.DefinitionName -ActionId $Action.id -Target "$keyPath\$valName" -BackupFile $backupFile
-                        }
+                        Complete-HushChangeEntry -Entry $change
                         $results += New-HushResult 'removeAutostart' "$keyPath\$valName" 'Applied' 'Run value removed (backed up)'
                     } catch {
                         $results += New-HushResult 'removeAutostart' "$keyPath\$valName" 'Error' $_.Exception.Message
@@ -241,7 +228,7 @@ function Invoke-HushRemoveAutostart {
         }
         'startupFolder' {
             foreach ($folder in (Get-HushStartupFolders -Scope $scope)) {
-                foreach ($item in @(Get-ChildItem -LiteralPath $folder -ErrorAction SilentlyContinue | Where-Object { $_.Name -like $pattern })) {
+                foreach ($item in @(Get-ChildItem -LiteralPath $folder -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like $pattern })) {
                     if (Test-HushExcluded -Type autostart -Name $item.Name -Exclusions $Context.Exclusions) {
                         $results += New-HushResult 'removeAutostart' $item.FullName 'Excluded' 'local exclusion'
                         continue
@@ -255,10 +242,9 @@ function Invoke-HushRemoveAutostart {
                         $backupFile = Backup-HushAutostart @{ kind = 'startupFolder'; originalPath = $item.FullName; fileName = $item.Name }
                         $backupDir = Split-Path -Parent $backupFile
                         Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $backupDir $item.Name) -Force -ErrorAction Stop
+                        $change = Initialize-HushAutostartChange -DefinitionName $Context.DefinitionName -ActionId $Action.id -Target $item.FullName -BackupFile $backupFile
                         Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
-                        if (Test-HushProp $Context 'DefinitionName') {
-                            Add-HushAutostartChange -DefinitionName $Context.DefinitionName -ActionId $Action.id -Target $item.FullName -BackupFile $backupFile
-                        }
+                        Complete-HushChangeEntry -Entry $change
                         $results += New-HushResult 'removeAutostart' $item.FullName 'Applied' 'Startup item removed (backed up)'
                     } catch {
                         if ($backupFile -and (Test-Path -LiteralPath $backupFile)) {
@@ -287,6 +273,11 @@ function Invoke-HushRemoveAutostart {
                     $results += New-HushResult 'removeAutostart' $full 'Excluded' 'local exclusion'
                     continue
                 }
+                if ($disableOnly -and ($task.State -eq 'Disabled' -or
+                        ((Test-HushProp $task 'Settings') -and $task.Settings -and $task.Settings.Enabled -eq $false))) {
+                    $results += New-HushResult 'removeAutostart' $full 'Skipped' 'scheduled task already disabled'
+                    continue
+                }
                 if ($Context.Preview) {
                     $verb = if ($disableOnly) { 'would disable' } else { 'would unregister' }
                     $results += New-HushResult 'removeAutostart' $full 'Preview' "$verb scheduled task"
@@ -300,16 +291,16 @@ function Invoke-HushRemoveAutostart {
                     $backupFile = Backup-HushAutostart @{ kind='scheduledTask'; taskName=$task.TaskName; taskPath=$task.TaskPath;
                         disableOnly=$disableOnly; xml="$xml"
                     }
+                    $change = Initialize-HushAutostartChange -DefinitionName $Context.DefinitionName -ActionId $Action.id -Target $full -BackupFile $backupFile
                     if ($disableOnly) {
                         Disable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
-                        $results += New-HushResult 'removeAutostart' $full 'Applied' 'scheduled task disabled (backed up)'
+                        $detail = 'scheduled task disabled (backed up)'
                     } else {
                         Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction Stop
-                        $results += New-HushResult 'removeAutostart' $full 'Applied' 'scheduled task removed (backed up)'
+                        $detail = 'scheduled task removed (backed up)'
                     }
-                    if (Test-HushProp $Context 'DefinitionName') {
-                        Add-HushAutostartChange -DefinitionName $Context.DefinitionName -ActionId $Action.id -Target $full -BackupFile $backupFile
-                    }
+                    Complete-HushChangeEntry -Entry $change
+                    $results += New-HushResult 'removeAutostart' $full 'Applied' $detail
                 } catch {
                     $results += New-HushResult 'removeAutostart' $full 'Error' $_.Exception.Message
                 }

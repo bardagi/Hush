@@ -91,7 +91,9 @@ foreach ($runtimeScript in @('Hush.Common.ps1', 'Invoke-Hush.ps1', 'Update-HushD
     Copy-Item -LiteralPath (Join-Path $srcDir $runtimeScript) -Destination $bin -Force
 }
 Copy-Item -Path (Join-Path $srcDir 'lib\*.ps1') -Destination $binLib -Force
-Copy-Item -Path (Join-Path $guiDir 'Hush-Settings.ps1') -Destination $bin -Force
+foreach ($guiScript in @('Hush-Settings.ps1', 'Hush.Operations.ps1')) {
+    Copy-Item -LiteralPath (Join-Path $guiDir $guiScript) -Destination $bin -Force
+}
 
 # 4b) Compile the small window/session probe helper with the built-in .NET Framework csc.exe
 #     so enforcement never runs Add-Type or spawns powershell.exe inside interactive sessions.
@@ -143,8 +145,9 @@ if (-not (Test-Path $exclPath)) {
     [pscustomobject]@{ processes = @(); services = @(); autostarts = @() } | ConvertTo-Json | Set-Content $exclPath -Encoding UTF8
 }
 if (-not (Test-Path $preferencesPath)) {
-    [pscustomobject]@{ snoozeUntil = $null; quietHours = @() } |
-        ConvertTo-Json -Depth 8 | Set-Content $preferencesPath -Encoding UTF8
+    # Use the runtime migration, explicitly targeting the installation even in a test shell.
+    . (Join-Path $binLib 'Hush.Core.ps1')
+    Get-HushPreferences -Paths ([pscustomobject]@{ State = $statePath; Preferences = $preferencesPath }) | Out-Null
 }
 if (-not (Test-Path $statePath)) {
     [pscustomobject]@{ appliedVersions = @{}; catalogVersion = 0; lastEnforceUtc = $null } |
