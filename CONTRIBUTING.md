@@ -1,5 +1,10 @@
 # Contributing
 
+Open a pull request against `main` and wait for both Quality checks.
+Request independent review when available, especially for changes to
+privileged operations, catalog validation and CI permissions. For suspected
+vulnerabilities, follow [the private reporting process](SECURITY.md).
+
 ## Quality checks
 
 Development requires the exact tool versions CI pins:
@@ -21,6 +26,20 @@ The command checks PowerShell formatting, lint and static-analysis rules, Window
 ```powershell
 .\tools\Invoke-Quality.ps1 -Fix
 ```
+
+The PowerShell 7 job also runs the window probe property tests. With the
+.NET 10 SDK, run these from the repository root. FsCheck generates random
+PID lists and malformed records and prints a counterexample on failure.
+The test project compiles the same C# file used by the installer and
+does not launch the probe or access other sessions.
+
+```powershell
+dotnet restore tests/WindowProbe.Fuzz --locked-mode
+dotnet run --project tests/WindowProbe.Fuzz --no-restore
+```
+
+CodeQL scans the C# code and GitHub Actions workflows. PSScriptAnalyzer
+checks the PowerShell scripts in the Quality job.
 
 ## Code and catalog boundaries
 

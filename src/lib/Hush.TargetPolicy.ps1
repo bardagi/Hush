@@ -21,21 +21,25 @@ function Test-HushHasWildcard {
     return ($Value -match '[*?\[\]]')
 }
 
-function Test-HushHasUnsafeChar {
-    # Control chars AND invisible/ambiguous Unicode (zero-width, format, surrogate, private
-    # use, line/paragraph separators) — anything that lets a name hide or masquerade.
-    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
-    $bad = @(
+$script:HushUnsafeUnicodeCategories = New-Object 'System.Collections.Generic.HashSet[System.Globalization.UnicodeCategory]'
+foreach ($cat in @(
         [System.Globalization.UnicodeCategory]::Format,
         [System.Globalization.UnicodeCategory]::Surrogate,
         [System.Globalization.UnicodeCategory]::OtherNotAssigned,
         [System.Globalization.UnicodeCategory]::LineSeparator,
         [System.Globalization.UnicodeCategory]::ParagraphSeparator,
         [System.Globalization.UnicodeCategory]::PrivateUse
-    )
+    )) {
+    [void]$script:HushUnsafeUnicodeCategories.Add($cat)
+}
+
+function Test-HushHasUnsafeChar {
+    # Control chars AND invisible/ambiguous Unicode (zero-width, format, surrogate, private
+    # use, line/paragraph separators) — anything that lets a name hide or masquerade.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
     foreach ($ch in $Value.ToCharArray()) {
         if ([char]::IsControl($ch)) { return $true }
-        if ([System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch) -in $bad) { return $true }
+        if ($script:HushUnsafeUnicodeCategories.Contains([System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch))) { return $true }
     }
     return $false
 }
@@ -137,13 +141,17 @@ function Test-HushRunKeyBackupPath {
 }
 
 function Test-HushStartupBackupPath {
-    param($Value)
+    param(
+        $Value,
+        [string[]]$StartupFolders
+    )
     if ($Value -isnot [string] -or $Value.Length -eq 0) { return $false }
     if ((Test-HushHasUnsafeChar $Value) -or (Test-HushHasWildcard $Value)) { return $false }
     $leaf = Split-Path -Leaf $Value
     if (-not (Test-HushSafeBackupFileName $leaf)) { return $false }
     $parent = Split-Path -Parent $Value
-    foreach ($folder in (Get-HushStartupFolders -Scope 'allUsers')) {
+    $folders = if ($StartupFolders) { $StartupFolders } else { Get-HushStartupFolders -Scope 'allUsers' }
+    foreach ($folder in $folders) {
         try {
             if ([System.IO.Path]::GetFullPath($parent).TrimEnd('\', '/').Equals(
                     [System.IO.Path]::GetFullPath($folder).TrimEnd('\', '/'),
@@ -171,7 +179,11 @@ function Test-HushScheduledTaskPath {
 
 function Test-HushBackup {
     <# Validate a backup document before restore. Returns @{ Ok = [bool]; Errors = @() } #>
-    param([Parameter(Mandatory)]$Backup, [string]$BackupFile)
+    param(
+        [Parameter(Mandatory)]$Backup,
+        [string]$BackupFile,
+        [string[]]$StartupFolders
+    )
     $errors = New-Object System.Collections.Generic.List[string]
 
     function Has($obj, $name) { Test-HushProp $obj $name }
@@ -201,7 +213,7 @@ function Test-HushBackup {
                     if (-not (Has $Backup $f)) { $errors.Add("missing $f") }
                 }
                 if ((Has $Backup 'fileName') -and -not (Test-HushSafeBackupFileName $Backup.fileName)) { $errors.Add('startup filename invalid') }
-                if ((Has $Backup 'originalPath') -and -not (Test-HushStartupBackupPath $Backup.originalPath)) { $errors.Add('startup original path invalid') }
+                if ((Has $Backup 'originalPath') -and -not (Test-HushStartupBackupPath -Value $Backup.originalPath -StartupFolders $StartupFolders)) { $errors.Add('startup original path invalid') }
                 if ((Has $Backup 'originalPath') -and (Has $Backup 'fileName') -and
                     ((Split-Path -Leaf $Backup.originalPath) -ne $Backup.fileName)) {
                     $errors.Add('startup filename does not match original path')

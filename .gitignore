@@ -2,3 +2,6 @@
 hush-private*.xml
 hush-private*.xml.dpapi
 *.pfx
+
+tests/WindowProbe.Fuzz/bin/
+tests/WindowProbe.Fuzz/obj/

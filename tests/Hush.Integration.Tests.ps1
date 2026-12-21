@@ -281,3 +281,77 @@ Describe 'Action guardrails and per-entry exclusions (Preview)' {
         ($res | Where-Object { $_.Target -like '*ADrop' }).Status | Should -Be 'Preview'
     }
 }
+
+Describe 'Compiled Hush.WindowProbe helper' {
+    BeforeAll {
+        $script:cscPath = foreach ($frameworkDir in @('Microsoft.NET\Framework64', 'Microsoft.NET\Framework')) {
+            $found = Get-Item -Path (Join-Path $env:windir "$frameworkDir\v4.*\csc.exe") -ErrorAction SilentlyContinue |
+                Sort-Object -Property { $_.Directory.Name } -Descending |
+                Select-Object -First 1
+            if ($found) { $found.FullName; break }
+        }
+        $script:probeBin = Join-Path $TestDrive 'probe-bin'
+        New-Item -ItemType Directory -Path $script:probeBin -Force | Out-Null
+        $script:probeExe = Join-Path $script:probeBin 'Hush.WindowProbe.exe'
+        $script:probeSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'src\Hush.WindowProbe.cs'
+        $script:compilerOutput = @(& $script:cscPath '/nologo' '/optimize+' '/target:exe' '/platform:anycpu' '/warnaserror+' "/out:$script:probeExe" $script:probeSrc 2>&1)
+        $script:compileExit = $LASTEXITCODE
+    }
+
+    It 'compiles cleanly with /warnaserror+ using built-in csc.exe' {
+        $script:cscPath | Should -Not -BeNullOrEmpty
+        $script:compileExit | Should -Be 0 -Because ($script:compilerOutput -join [Environment]::NewLine)
+        Test-Path -LiteralPath $script:probeExe | Should -BeTrue
+    }
+
+    It 'lists visible window PIDs via stdout and --output' {
+        $stdoutLines = @(& $script:probeExe '--list-windows' 2>$null)
+        $LASTEXITCODE | Should -Be 0
+        foreach ($line in $stdoutLines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parsedPid = 0
+            [int]::TryParse($line.Trim(), [ref]$parsedPid) | Should -BeTrue
+            $parsedPid | Should -BeGreaterThan 0
+        }
+
+        $outFile = Join-Path $TestDrive 'windows.txt'
+        & $script:probeExe '--list-windows' '--output' $outFile | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        Test-Path -LiteralPath $outFile | Should -BeTrue
+        foreach ($line in @(Get-Content -LiteralPath $outFile -Encoding ASCII)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parsedPid = 0
+            [int]::TryParse($line.Trim(), [ref]$parsedPid) | Should -BeTrue
+            $parsedPid | Should -BeGreaterThan 0
+        }
+    }
+
+    It 'fails closed on invalid arguments' {
+        & $script:probeExe '--bogus' | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+
+        & $script:probeExe '--probe-session' '-1' | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+    }
+
+    It 'integrates with Get-HushVisibleWindowPids in the current session' {
+        $currentIsSystem = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18')
+        if ($currentIsSystem) { return }
+        $binDir = $script:probeBin
+        Mock Get-HushPaths { [pscustomobject]@{ Bin = $binDir } }
+        $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        $result = Get-HushVisibleWindowPids -SessionIds @($sessionId)
+        $result.Available | Should -BeTrue
+        foreach ($visiblePid in @($result.VisiblePids)) {
+            $visiblePid | Should -BeGreaterThan 0
+        }
+    }
+
+    It 'fails closed when Hush.WindowProbe.exe is missing' {
+        $missingBin = Join-Path $TestDrive 'empty-bin'
+        New-Item -ItemType Directory -Path $missingBin -Force | Out-Null
+        Mock Get-HushPaths { [pscustomobject]@{ Bin = $missingBin } }
+        $result = Get-HushVisibleWindowPids -SessionIds @(1)
+        $result.Available | Should -BeFalse
+    }
+}

@@ -198,16 +198,19 @@ try {
             @($optionalActionsByDefinition[$name])
         } else { @() }
         $context.DefinitionName = $name
+        $defErrors = 0
         foreach ($action in @($def.actions)) {
             foreach ($r in @(Invoke-HushAction -Action $action -Context $context)) {
                 $allResults.Add($r)
                 $msg = "[$name] $($r.Type) $($r.Target): $($r.Status) — $($r.Detail)"
-                if ($r.Status -eq 'Error') { Write-HushLog -Level Error -Component 'enforce' -Message $msg }
-                elseif ($r.Status -in @('Blocked', 'Excluded')) { Write-HushLog -Level Warning -Component 'enforce' -Message $msg }
+                if ($r.Status -eq 'Error') {
+                    $defErrors++
+                    Write-HushLog -Level Error -Component 'enforce' -Message $msg
+                } elseif ($r.Status -in @('Blocked', 'Excluded')) { Write-HushLog -Level Warning -Component 'enforce' -Message $msg }
                 else { Write-HushLog -Component 'enforce' -Message $msg }
             }
         }
-        if (-not $Preview) { $applied[$name] = $def.definitionVersion }
+        if (-not $Preview -and $defErrors -eq 0) { $applied[$name] = $def.definitionVersion }
     }
 
     # --- Persist state (skip in preview so dry-runs are side-effect free) ---
@@ -238,8 +241,7 @@ try {
     if (-not $Preview -and $errs -gt 0) { exit 1 }
     exit 0
 } catch {
-    Exit-HushCatalogLock -Lock $catalogLock
-    if ($paths -and (Test-Path -LiteralPath $paths.State) -and -not $Preview) {
+    if ($paths -and -not $Preview) {
         try {
             $failedState = Read-HushJson -Path $paths.State
             if (-not $failedState) { $failedState = [pscustomobject]@{} }
@@ -251,6 +253,7 @@ try {
             Write-HushJsonAtomic -Path $paths.State -Object $failedState
         } catch { }
     }
+    Exit-HushCatalogLock -Lock $catalogLock
     Write-HushLog -Level Error -Component 'enforce' -Message "Enforce aborted: $($_.Exception.Message)"
     $allResults
     exit 1

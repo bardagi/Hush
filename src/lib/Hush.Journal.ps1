@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     Hush.Journal.ps1
     Reversible change journal, backup validation, and restoration.
@@ -15,11 +15,20 @@ function New-HushResult {
 
 # ----------------------------------------------------------------------------- reversible change journal
 
+$script:HushJournalCache = $null
+$script:HushJournalCachePath = $null
+
 function Get-HushChangeJournal {
-    $doc = Read-HushJson -Path (Get-HushPaths).Changes
-    if (-not $doc -or -not (Test-HushProp $doc 'changes')) {
-        return [pscustomobject]@{ schemaVersion = 1; changes = @() }
+    $path = (Get-HushPaths).Changes
+    if ($null -ne $script:HushJournalCache -and $script:HushJournalCachePath -eq $path) {
+        return $script:HushJournalCache
     }
+    $doc = Read-HushJson -Path $path
+    if (-not $doc -or -not (Test-HushProp $doc 'changes')) {
+        $doc = [pscustomobject]@{ schemaVersion = 1; changes = @() }
+    }
+    $script:HushJournalCache = $doc
+    $script:HushJournalCachePath = $path
     return $doc
 }
 
@@ -37,12 +46,16 @@ function Get-HushChangeEntry {
 
 function Set-HushChangeEntry {
     param([Parameter(Mandatory)]$Entry)
+    $path = (Get-HushPaths).Changes
     $journal = Get-HushChangeJournal
     $remaining = @($journal.changes | Where-Object { $_.key -ne $Entry.key })
-    Write-HushJsonAtomic -Path (Get-HushPaths).Changes -Object ([pscustomobject]@{
-            schemaVersion = 1
-            changes       = @($remaining + $Entry)
-        })
+    $updated = [pscustomobject]@{
+        schemaVersion = 1
+        changes       = @($remaining + $Entry)
+    }
+    Write-HushJsonAtomic -Path $path -Object $updated
+    $script:HushJournalCache = $updated
+    $script:HushJournalCachePath = $path
 }
 
 function Initialize-HushChange {
@@ -157,7 +170,8 @@ function Restore-HushChangeEntry {
                 }
             } else {
                 if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
-                Set-ItemProperty -LiteralPath $path -Name $Entry.valueName -Value $Entry.priorValueData -Type $Entry.priorValueKind -Force
+                $priorData = ConvertTo-HushRegistryData -ValueType ([string]$Entry.priorValueKind) -Data $Entry.priorValueData
+                Set-ItemProperty -LiteralPath $path -Name $Entry.valueName -Value $priorData -Type $Entry.priorValueKind -Force
             }
         }
         'autostart' {
@@ -215,7 +229,8 @@ function Restore-HushBackup {
     switch ($b.kind) {
         'registryRun' {
             if (-not (Test-Path -LiteralPath $b.keyPath)) { New-Item -Path $b.keyPath -Force | Out-Null }
-            Set-ItemProperty -LiteralPath $b.keyPath -Name $b.valueName -Value $b.valueData -Type $b.valueKind -Force
+            $valueData = ConvertTo-HushRegistryData -ValueType ([string]$b.valueKind) -Data $b.valueData
+            Set-ItemProperty -LiteralPath $b.keyPath -Name $b.valueName -Value $valueData -Type $b.valueKind -Force
         }
         'startupFolder' {
             $src = Join-Path (Split-Path -Parent $BackupFile) $b.fileName

@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     Hush.CatalogStore.ps1
     Verified catalog snapshot and lock management.
@@ -6,24 +6,29 @@
     This file is dot-sourced by the Hush compatibility loaders.
 #>
 
-function Test-HushCatalogSnapshotComplete {
+function Get-HushCatalogSnapshotManifest {
     param([Parameter(Mandatory)][string]$Root)
     try {
         $manifestPath = Join-Path $Root 'manifest.json'
         $signaturePath = Join-Path $Root 'manifest.json.sig'
-        if (-not (Test-Path -LiteralPath $manifestPath) -or -not (Test-Path -LiteralPath $signaturePath)) { return $false }
+        if (-not (Test-Path -LiteralPath $manifestPath) -or -not (Test-Path -LiteralPath $signaturePath)) { return $null }
         $manifest = Read-HushJson -Path $manifestPath
         $valid = Test-HushManifest -Manifest $manifest -AllowExpired
-        if (-not $valid.Ok) { return $false }
+        if (-not $valid.Ok) { return $null }
         foreach ($entry in @($manifest.definitions)) {
             $entryValid = Test-HushManifestEntry -Entry $entry
-            if (-not $entryValid.Ok) { return $false }
+            if (-not $entryValid.Ok) { return $null }
             $definitionPath = Join-Path $Root $entry.file
-            if (-not (Test-Path -LiteralPath $definitionPath)) { return $false }
-            if ((Get-HushFileSha256Hex -Path $definitionPath) -ne ([string]$entry.sha256).ToLowerInvariant()) { return $false }
+            if (-not (Test-Path -LiteralPath $definitionPath)) { return $null }
+            if ((Get-HushFileSha256Hex -Path $definitionPath) -ne ([string]$entry.sha256).ToLowerInvariant()) { return $null }
         }
-        return $true
-    } catch { return $false }
+        return $manifest
+    } catch { return $null }
+}
+
+function Test-HushCatalogSnapshotComplete {
+    param([Parameter(Mandatory)][string]$Root)
+    return ($null -ne (Get-HushCatalogSnapshotManifest -Root $Root))
 }
 
 function Get-HushCatalogFiles {
@@ -42,8 +47,8 @@ function Get-HushCatalogFiles {
                 $snapshot = Join-Path $paths.Catalogs $directory
                 $manifest = Join-Path $snapshot 'manifest.json'
                 $signature = Join-Path $snapshot 'manifest.json.sig'
-                if ((Test-HushCatalogSnapshotComplete -Root $snapshot) -and
-                    ((Read-HushJson -Path $manifest).catalogVersion -eq [int64]$pointer.catalogVersion)) {
+                $manifestDoc = Get-HushCatalogSnapshotManifest -Root $snapshot
+                if ($manifestDoc -and ([int64]$manifestDoc.catalogVersion -eq [int64]$pointer.catalogVersion)) {
                     return [pscustomobject]@{
                         Root           = $snapshot
                         Manifest       = $manifest
@@ -61,8 +66,8 @@ function Get-HushCatalogFiles {
                 Sort-Object LastWriteTimeUtc -Descending)) {
         $candidateManifest = Join-Path $candidate.FullName 'manifest.json'
         $candidateSignature = Join-Path $candidate.FullName 'manifest.json.sig'
-        if (Test-HushCatalogSnapshotComplete -Root $candidate.FullName) {
-            $candidateManifestDoc = Read-HushJson -Path $candidateManifest
+        $candidateManifestDoc = Get-HushCatalogSnapshotManifest -Root $candidate.FullName
+        if ($candidateManifestDoc) {
             return [pscustomobject]@{
                 Root           = $candidate.FullName
                 Manifest       = $candidateManifest

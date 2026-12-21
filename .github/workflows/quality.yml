@@ -46,6 +46,12 @@ jobs:
         shell: pwsh
         run: .\tools\Invoke-Quality.ps1
 
+      - name: Restore locked window probe test dependencies
+        run: dotnet restore tests/WindowProbe.Fuzz --locked-mode
+
+      - name: Fuzz window probe PID parsing
+        run: dotnet run --project tests/WindowProbe.Fuzz --no-restore
+
   # The runtime targets Windows PowerShell 5.1 (built into Windows); the job above runs
   # under pwsh 7. This job re-runs the test suite under 5.1 so a 5.1-only runtime regression
   # is caught.

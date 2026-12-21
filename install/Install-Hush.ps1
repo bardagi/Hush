@@ -87,11 +87,33 @@ Protect-HushInstallTree -Root $root -Bin $bin -Cache $cache -Logs $logs -Backups
 # 4) Copy only the runtime entrypoints, compatibility loader, and its split libraries into
 #    the already-hardened executable directory. Authoring/signing tools stay out of the
 #    SYSTEM-executed tree.
-foreach ($runtimeScript in @('Hush.Common.ps1', 'Hush.WindowProbe.ps1', 'Invoke-Hush.ps1', 'Update-HushDefinitions.ps1')) {
+foreach ($runtimeScript in @('Hush.Common.ps1', 'Invoke-Hush.ps1', 'Update-HushDefinitions.ps1')) {
     Copy-Item -LiteralPath (Join-Path $srcDir $runtimeScript) -Destination $bin -Force
 }
 Copy-Item -Path (Join-Path $srcDir 'lib\*.ps1') -Destination $binLib -Force
 Copy-Item -Path (Join-Path $guiDir 'Hush-Settings.ps1') -Destination $bin -Force
+
+# 4b) Compile the small window/session probe helper with the built-in .NET Framework csc.exe
+#     so enforcement never runs Add-Type or spawns powershell.exe inside interactive sessions.
+function Resolve-HushCSharpCompiler {
+    if ($env:windir) {
+        foreach ($frameworkDir in @('Microsoft.NET\Framework64', 'Microsoft.NET\Framework')) {
+            $pattern = Join-Path $env:windir "$frameworkDir\v4.*\csc.exe"
+            $found = Get-Item -Path $pattern -ErrorAction SilentlyContinue |
+                Sort-Object -Property { $_.Directory.Name } -Descending |
+                Select-Object -First 1
+            if ($found) { return $found.FullName }
+        }
+    }
+    throw 'Could not find .NET Framework C# compiler (csc.exe) to build Hush.WindowProbe.exe.'
+}
+$csc = Resolve-HushCSharpCompiler
+$probeSource = Join-Path $srcDir 'Hush.WindowProbe.cs'
+$probeOutput = Join-Path $bin 'Hush.WindowProbe.exe'
+$compilerOutput = @(& $csc '/nologo' '/optimize+' '/target:exe' '/platform:anycpu' '/warnaserror+' "/out:$probeOutput" $probeSource 2>&1)
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $probeOutput)) {
+    throw "Failed to compile Hush.WindowProbe.exe: $($compilerOutput -join [Environment]::NewLine)"
+}
 
 # 5) config.json
 $config = [pscustomobject]@{

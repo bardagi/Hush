@@ -55,7 +55,7 @@ if ($CatalogVersion -le 0) { $CatalogVersion = 1 }
 
 $defs = @()
 $names = @{}
-foreach ($file in (Get-ChildItem -Path $DefinitionsDir -Filter *.json | Where-Object { $_.Name -ne 'manifest.json' })) {
+foreach ($file in (Get-ChildItem -Path $DefinitionsDir -Filter *.json | Where-Object { $_.Name -ne 'manifest.json' } | Sort-Object Name)) {
     if (-not (Test-HushSafeCacheFileName $file.Name)) { throw "$($file.Name): unsafe definition file name (must be a bare *.json)" }
     $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
     $def = [System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
