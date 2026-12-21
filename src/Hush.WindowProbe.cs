@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -111,7 +112,7 @@ namespace Hush.WindowProbe
                     string[] lines = new string[ids.Length];
                     for (int i = 0; i < ids.Length; i++)
                     {
-                        lines[i] = ids[i].ToString();
+                        lines[i] = ids[i].ToString(CultureInfo.InvariantCulture);
                     }
 
                     if (!string.IsNullOrEmpty(outputPath))
@@ -227,6 +228,29 @@ namespace Hush.WindowProbe
             return "\"" + value.Replace("\"", "\\\"") + "\"";
         }
 
+        // Accept only the decimal PID records emitted by --list-windows.
+        // An empty file is a valid result, but a malformed record invalidates the entire probe.
+        internal static bool TryParseProcessIds(IEnumerable<string> lines, out int[] processIds)
+        {
+            processIds = null;
+            var parsed = new SortedSet<int>();
+            foreach (string line in lines)
+            {
+                int pid;
+                if (!int.TryParse(line, NumberStyles.None, CultureInfo.InvariantCulture, out pid) ||
+                    pid <= 0 || line != pid.ToString(CultureInfo.InvariantCulture))
+                {
+                    return false;
+                }
+
+                parsed.Add(pid);
+            }
+
+            processIds = new int[parsed.Count];
+            parsed.CopyTo(processIds);
+            return true;
+        }
+
         private static bool TryProbeSession(int sessionId, int timeoutMilliseconds, out int[] processIds)
         {
             processIds = null;
@@ -301,29 +325,7 @@ namespace Hush.WindowProbe
                     return false;
                 }
 
-                var parsed = new HashSet<int>();
-                string[] lines = File.ReadAllLines(outputPath, Encoding.ASCII);
-                for (int i = 0; i < lines.Length; i++)
-                {
-                    string line = lines[i];
-                    if (string.IsNullOrWhiteSpace(line))
-                    {
-                        continue;
-                    }
-
-                    int pid;
-                    if (!int.TryParse(line.Trim(), out pid) || pid <= 0)
-                    {
-                        return false;
-                    }
-
-                    parsed.Add(pid);
-                }
-
-                processIds = new int[parsed.Count];
-                parsed.CopyTo(processIds);
-                Array.Sort(processIds);
-                return true;
+                return TryParseProcessIds(File.ReadLines(outputPath, Encoding.ASCII), out processIds);
             }
             finally
             {
