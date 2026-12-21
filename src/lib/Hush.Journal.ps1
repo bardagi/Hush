@@ -24,7 +24,11 @@ function Get-HushChangeJournal {
         return $script:HushJournalCache
     }
     $doc = Read-HushJson -Path $path
-    if (-not $doc -or -not (Test-HushProp $doc 'changes')) {
+    if (Test-Path -LiteralPath $path) {
+        if (-not (Test-HushProp $doc 'changes') -or $doc.changes -isnot [array]) {
+            throw 'Invalid change journal. Preserve it for recovery.'
+        }
+    } else {
         $doc = [pscustomobject]@{ schemaVersion = 1; changes = @() }
     }
     $script:HushJournalCache = $doc
@@ -112,12 +116,17 @@ function Complete-HushChange {
     param([Parameter(Mandatory)][string]$DefinitionName, [Parameter(Mandatory)][string]$ActionId)
     $entry = Get-HushChangeEntry -DefinitionName $DefinitionName -ActionId $ActionId
     if (-not $entry) { return }
+    Complete-HushChangeEntry -Entry $entry
+}
+
+function Complete-HushChangeEntry {
+    param([Parameter(Mandatory)]$Entry)
     $entry | Add-Member applied $true -Force
     $entry | Add-Member appliedUtc ([datetime]::UtcNow.ToString('o')) -Force
     Set-HushChangeEntry -Entry $entry
 }
 
-function Add-HushAutostartChange {
+function Initialize-HushAutostartChange {
     param(
         [Parameter(Mandatory)][string]$DefinitionName,
         [Parameter(Mandatory)][string]$ActionId,
@@ -125,19 +134,23 @@ function Add-HushAutostartChange {
         [Parameter(Mandatory)][string]$BackupFile
     )
     $targetHash = (Get-HushSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes($Target))).Substring(0, 16)
+    $key = "$(Get-HushChangeKey -DefinitionName $DefinitionName -ActionId $ActionId)/$targetHash"
+    # Keep the first baseline until restored, even if an updater recreates the target.
+    $existing = (Get-HushChangeJournal).changes | Where-Object { $_.key -eq $key -and -not $_.restored } | Select-Object -First 1
+    if ($existing) { return $existing }
     $entry = [pscustomobject]@{
-        key            = "$(Get-HushChangeKey -DefinitionName $DefinitionName -ActionId $ActionId)/$targetHash"
+        key            = $key
         definitionName = $DefinitionName
         actionId       = $ActionId
         type           = 'autostart'
         target         = $Target
         backupFile     = $BackupFile
-        applied        = $true
+        applied        = $false
         restored       = $false
         capturedUtc    = [datetime]::UtcNow.ToString('o')
-        appliedUtc     = [datetime]::UtcNow.ToString('o')
     }
     Set-HushChangeEntry -Entry $entry
+    return $entry
 }
 
 function Restore-HushChangeEntry {
@@ -165,8 +178,9 @@ function Restore-HushChangeEntry {
         'registry' {
             $path = "HKLM:\$($Entry.path)"
             if (-not $Entry.priorValueExists) {
-                if (Test-Path -LiteralPath $path) {
-                    Remove-ItemProperty -LiteralPath $path -Name $Entry.valueName -Force -ErrorAction SilentlyContinue
+                if ((Test-Path -LiteralPath $path -ErrorAction Stop) -and
+                    ((Get-Item -LiteralPath $path -ErrorAction Stop).GetValueNames() -contains $Entry.valueName)) {
+                    Remove-ItemProperty -LiteralPath $path -Name $Entry.valueName -Force -ErrorAction Stop
                 }
             } else {
                 if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
@@ -179,6 +193,8 @@ function Restore-HushChangeEntry {
         }
         default { throw "Unknown journal entry type '$($Entry.type)'" }
     }
+    # Only change the cached record after the journal write succeeds.
+    $Entry = $Entry.PSObject.Copy()
     $Entry | Add-Member restored $true -Force
     $Entry | Add-Member restoredUtc ([datetime]::UtcNow.ToString('o')) -Force
     Set-HushChangeEntry -Entry $Entry
@@ -208,6 +224,10 @@ function Backup-HushAutostart {
     param([Parameter(Mandatory)][hashtable]$Entry)
     $paths = Get-HushPaths
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $valid = Test-HushBackup -Backup ([pscustomobject]$Entry)
+    if (-not $valid.Ok) { throw "Cannot create restorable backup: $($valid.Errors -join '; ')" }
+    # Startup payloads retain their original names for compatibility with old backups.
+    if ($Entry.kind -eq 'startupFolder') { $stamp += '-' + [guid]::NewGuid().ToString('N') }
     $dir = Join-Path $paths.Backups $stamp
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $file = Join-Path $dir ("{0}.json" -f [guid]::NewGuid().ToString('N'))
@@ -234,10 +254,10 @@ function Restore-HushBackup {
         }
         'startupFolder' {
             $src = Join-Path (Split-Path -Parent $BackupFile) $b.fileName
-            Copy-Item -LiteralPath $src -Destination $b.originalPath -Force
+            Copy-Item -LiteralPath $src -Destination $b.originalPath -Force -ErrorAction Stop
         }
         'scheduledTask' {
-            Register-ScheduledTask -Xml $b.xml -TaskName $b.taskName -TaskPath $b.taskPath -Force | Out-Null
+            Register-ScheduledTask -Xml $b.xml -TaskName $b.taskName -TaskPath $b.taskPath -Force -ErrorAction Stop | Out-Null
         }
         default { throw "Unknown backup kind: $($b.kind)" }
     }

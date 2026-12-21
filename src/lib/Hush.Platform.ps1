@@ -10,8 +10,8 @@
 #  $Context = @{ Preview = [bool]; Exclusions = <obj>; Config = <obj> }
 # =============================================================================
 
-function Get-HushDescendantPids {
-    param([Parameter(Mandatory)][int]$ParentId, [Parameter(Mandatory)]$AllProcs)
+function Get-HushChildIndex {
+    param([Parameter(Mandatory)]$AllProcs)
     $childrenByParent = @{}
     foreach ($proc in $AllProcs) {
         $ppid = [int]$proc.ParentProcessId
@@ -20,8 +20,14 @@ function Get-HushDescendantPids {
         }
         $childrenByParent[$ppid].Add([int]$proc.ProcessId)
     }
+    return $childrenByParent
+}
+
+function Get-HushDescendantPids {
+    param([Parameter(Mandatory)][int]$ParentId, [Parameter(Mandatory)][hashtable]$ChildrenByParent)
     $visited = New-Object 'System.Collections.Generic.HashSet[int]'
     $stack = New-Object 'System.Collections.Generic.Stack[int]'
+    [void]$visited.Add($ParentId)
     $stack.Push($ParentId)
     while ($stack.Count -gt 0) {
         $current = $stack.Pop()

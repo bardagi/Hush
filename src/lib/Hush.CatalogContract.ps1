@@ -167,14 +167,14 @@ function Test-HushManifest {
     }
     $published = $null
     $expires = $null
-    if (-not (Test-HushProp $Manifest 'publishedAt')) { $errors.Add('publishedAt missing') }
+    if (-not (Test-HushProp $Manifest 'publishedAt') -or $null -eq $Manifest.publishedAt) { $errors.Add('publishedAt missing') }
     else { try { $published = ConvertTo-HushUtc $Manifest.publishedAt } catch { $errors.Add('publishedAt invalid') } }
-    if (-not (Test-HushProp $Manifest 'expiresAt')) { $errors.Add('expiresAt missing') }
+    if (-not (Test-HushProp $Manifest 'expiresAt') -or $null -eq $Manifest.expiresAt) { $errors.Add('expiresAt missing') }
     else { try { $expires = ConvertTo-HushUtc $Manifest.expiresAt } catch { $errors.Add('expiresAt invalid') } }
     if ($published -and $expires -and $expires -le $published) { $errors.Add('expiresAt must be after publishedAt') }
     if ($expires -and -not $AllowExpired -and [datetime]::UtcNow -gt $expires) { $errors.Add('manifest expired') }
     if (-not (Test-HushProp $Manifest 'definitions') -or $null -eq $Manifest.definitions -or
-        $Manifest.definitions -is [string]) {
+        $Manifest.definitions -isnot [array]) {
         $errors.Add('definitions must be an array')
     } else {
         $names = @{}
