@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     Hush.Core.ps1
     Core paths, persistence, logging, and cryptographic helpers.
@@ -41,6 +41,7 @@ function Get-HushPaths {
 }
 
 $script:HushEventSource = 'Hush'
+$script:HushEventSourceAvailable = $null
 
 # ----------------------------------------------------------------------------- logging
 
@@ -51,20 +52,25 @@ function Write-HushLog {
         [ValidateSet('Info', 'Warning', 'Error')][string]$Level = 'Info',
         [string]$Component = 'Hush'
     )
-    $paths = Get-HushPaths
+    $root = Get-HushRoot
+    $logsDir = Join-Path $root 'logs'
+    $logFile = Join-Path $logsDir 'hush.log'
     $line = '{0} [{1}] [{2}] {3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Component, $Message
 
     try {
-        if (-not (Test-Path $paths.Logs)) { New-Item -ItemType Directory -Path $paths.Logs -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Path $logsDir -Force | Out-Null }
         # Rotate at ~1 MB (keep one previous file).
-        if ((Test-Path $paths.LogFile) -and ((Get-Item $paths.LogFile).Length -gt 1MB)) {
-            Move-Item -Path $paths.LogFile -Destination "$($paths.LogFile).1" -Force
+        if ((Test-Path -LiteralPath $logFile) -and ((Get-Item -LiteralPath $logFile).Length -gt 1MB)) {
+            Move-Item -LiteralPath $logFile -Destination "$logFile.1" -Force
         }
-        Add-Content -Path $paths.LogFile -Value $line -Encoding UTF8
+        Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8
     } catch { }
 
     try {
-        if ([System.Diagnostics.EventLog]::SourceExists($script:HushEventSource)) {
+        if ($null -eq $script:HushEventSourceAvailable) {
+            $script:HushEventSourceAvailable = [System.Diagnostics.EventLog]::SourceExists($script:HushEventSource)
+        }
+        if ($script:HushEventSourceAvailable) {
             $entry = switch ($Level) { 'Error' { 'Error' } 'Warning' { 'Warning' } default { 'Information' } }
             $eventId = switch ($Level) { 'Error' { 1003 } 'Warning' { 1002 } default { 1001 } }
             Write-EventLog -LogName 'Application' -Source $script:HushEventSource -EntryType $entry -EventId $eventId -Message $Message

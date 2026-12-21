@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     Update-HushDefinitions.ps1   (FETCHER)
 
@@ -21,21 +21,29 @@ $fetchOperationId = [guid]::NewGuid().ToString('N')
 $fetchRequestedAtUtc = $null
 $previousFetchStatus = $null
 
-function Get-HushUrlBytes {
-    param([Parameter(Mandatory)][string]$Url)
-    Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
-    $handler = New-Object System.Net.Http.HttpClientHandler
-    $client = New-Object System.Net.Http.HttpClient($handler)
-    try {
-        $client.Timeout = [timespan]::FromSeconds(30)
+$httpHandler = $null
+$httpClient = $null
+
+function Get-HushHttpClient {
+    if ($null -eq $script:httpClient) {
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+        $script:httpHandler = New-Object System.Net.Http.HttpClientHandler
+        $script:httpClient = New-Object System.Net.Http.HttpClient($script:httpHandler)
+        $script:httpClient.Timeout = [timespan]::FromSeconds(30)
         # Cap the in-memory response so a hostile/MITM endpoint can't exhaust memory before
         # the signature is even checked. Catalogs and definitions are tiny (a few KB).
-        $client.MaxResponseContentBufferSize = 5MB
-        $client.DefaultRequestHeaders.UserAgent.ParseAdd('Hush/1.0')
-        $resp = $client.GetAsync($Url).GetAwaiter().GetResult()
-        if (-not $resp.IsSuccessStatusCode) { throw "HTTP $([int]$resp.StatusCode) fetching $Url" }
-        return $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-    } finally { $client.Dispose(); $handler.Dispose() }
+        $script:httpClient.MaxResponseContentBufferSize = 5MB
+        $script:httpClient.DefaultRequestHeaders.UserAgent.ParseAdd('Hush/1.0')
+    }
+    return $script:httpClient
+}
+
+function Get-HushUrlBytes {
+    param([Parameter(Mandatory)][string]$Url)
+    $client = Get-HushHttpClient
+    $resp = $client.GetAsync($Url).GetAwaiter().GetResult()
+    if (-not $resp.IsSuccessStatusCode) { throw "HTTP $([int]$resp.StatusCode) fetching $Url" }
+    return $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
 }
 
 try {
@@ -111,6 +119,7 @@ try {
     # Any failure aborts the whole fetch so the signed manifest cache never points at
     # missing, stale, or hash-mismatched definition files.
     $staged = @{}   # cacheFileName -> bytes
+    $stagedHashes = @{}   # cacheFileName -> lowercase sha256 hex
     $stageFailures = New-Object System.Collections.Generic.List[string]
     $activeRoot = if ($active) { $active.Root } else { $paths.Cache }
     foreach ($entry in @($manifest.definitions)) {
@@ -165,6 +174,7 @@ try {
                 } catch { }
             }
             $staged[$entry.file] = $defBytes
+            $stagedHashes[$entry.file] = $hash
         } catch {
             Write-HushLog -Level Warning -Component 'fetch' -Message "$($entry.name): fetch error — $($_.Exception.Message) — skipped."
             $stageFailures.Add("$($entry.name): fetch error")
@@ -178,6 +188,7 @@ try {
     # 3) Commit a complete immutable snapshot, then atomically switch the active pointer.
     # SYSTEM can never observe a manifest whose definition files are only partly written.
     $manifestHash = Get-HushSha256Hex -Bytes $manifestBytes
+    $sigHash = Get-HushSha256Hex -Bytes $sigBytes
     $snapshotName = '{0}-{1}' -f $manifestValid.CatalogVersion, $manifestHash.Substring(0, 16)
     $snapshot = Join-Path $paths.Catalogs $snapshotName
     $snapshotReady = $false
@@ -185,12 +196,12 @@ try {
         try {
             $snapshotReady = ((Get-HushFileSha256Hex -Path (Join-Path $snapshot 'manifest.json')) -eq $manifestHash)
             if ($snapshotReady) {
-                $snapshotReady = ((Get-HushFileSha256Hex -Path (Join-Path $snapshot 'manifest.json.sig')) -eq (Get-HushSha256Hex -Bytes $sigBytes))
+                $snapshotReady = ((Get-HushFileSha256Hex -Path (Join-Path $snapshot 'manifest.json.sig')) -eq $sigHash)
             }
             if ($snapshotReady) {
                 foreach ($file in $staged.Keys) {
                     if (-not (Test-Path -LiteralPath (Join-Path $snapshot $file)) -or
-                        (Get-HushFileSha256Hex -Path (Join-Path $snapshot $file)) -ne (Get-HushSha256Hex -Bytes $staged[$file])) {
+                        (Get-HushFileSha256Hex -Path (Join-Path $snapshot $file)) -ne $stagedHashes[$file]) {
                         $snapshotReady = $false
                         break
                     }
@@ -227,16 +238,21 @@ try {
             directory      = $snapshotName
             manifestSha256 = $manifestHash
         })
-    # Keep a small rollback window without allowing unbounded catalog growth. The active
-    # snapshot is never selected for deletion, even if timestamps are unexpectedly equal.
-    $oldSnapshots = @(Get-ChildItem -LiteralPath $paths.Catalogs -Directory -ErrorAction SilentlyContinue |
+    # Keep a small rollback window without allowing unbounded catalog growth. Filter to real
+    # snapshot directories first so orphaned .staging-* dirs cannot evict valid snapshots.
+    $catalogDirs = @(Get-ChildItem -LiteralPath $paths.Catalogs -Directory -ErrorAction SilentlyContinue)
+    $oldSnapshots = @($catalogDirs |
+            Where-Object { $_.Name -match '^[0-9]+-[0-9a-f]{16}(?:-[0-9a-f]{8})?$' } |
             Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 3)
     $activeName = if ($active) { Split-Path -Leaf $active.Root } else { '' }
     foreach ($old in $oldSnapshots) {
-        if ($old.Name -ne $snapshotName -and $old.Name -ne $activeName -and
-            $old.Name -match '^[0-9]+-[0-9a-f]{16}(?:-[0-9a-f]{8})?$') {
+        if ($old.Name -ne $snapshotName -and $old.Name -ne $activeName) {
             Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+    $stagingCutoff = [datetime]::UtcNow.AddHours(-1)
+    foreach ($staleStaging in @($catalogDirs | Where-Object { $_.Name -like '.staging-*' -and $_.LastWriteTimeUtc -lt $stagingCutoff })) {
+        Remove-Item -LiteralPath $staleStaging.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # 4) Record the successful fetch time. The fetcher (LOCAL SERVICE) writes ONLY into the
@@ -257,7 +273,6 @@ try {
     $catalogLock = $null
     exit 0
 } catch {
-    Exit-HushCatalogLock -Lock $catalogLock
     if ($paths -and (Test-Path -LiteralPath $paths.Cache)) {
         try {
             Write-HushJsonAtomic -Path $paths.FetchStatus -Object ([pscustomobject]@{
@@ -271,6 +286,10 @@ try {
                 })
         } catch { }
     }
+    Exit-HushCatalogLock -Lock $catalogLock
     Write-HushLog -Level Error -Component 'fetch' -Message "Fetch aborted: $($_.Exception.Message)"
     exit 1
+} finally {
+    if ($null -ne $httpClient) { try { $httpClient.Dispose() } catch { } }
+    if ($null -ne $httpHandler) { try { $httpHandler.Dispose() } catch { } }
 }

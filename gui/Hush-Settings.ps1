@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     Hush-Settings.ps1   (GUI)
 
@@ -77,6 +77,9 @@ function Start-HushTask([string]$Name, [string]$ScriptName, [string[]]$ScriptArg
             Start-ScheduledTask -TaskName $Name
             for ($i = 0; $i -lt 60; $i++) {
                 Start-Sleep -Milliseconds 500
+                try {
+                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Action] {}, 'Background')
+                } catch { }
                 $info = Get-ScheduledTaskInfo -TaskName $Name -ErrorAction SilentlyContinue
                 if (-not $info) { continue }
                 if ($info.LastRunTime -ge $requested -and $info.State -ne 'Running') {
@@ -306,10 +309,12 @@ if (-not $catalog) {
                 }
             }
         }
-        Write-HushJsonAtomic -Path $paths.Enabled -Object ([pscustomobject]@{
-                enabled         = $sel
-                optionalActions = [pscustomobject]$optional
-            })
+        $updatedEnabledDoc = [pscustomobject]@{
+            enabled         = $sel
+            optionalActions = [pscustomobject]$optional
+        }
+        Write-HushJsonAtomic -Path $paths.Enabled -Object $updatedEnabledDoc
+        $script:enabledDoc = $updatedEnabledDoc
         [System.Windows.MessageBox]::Show("Saved selections. Preview a definition before running enforcement.", 'Hush') | Out-Null
     })
 
@@ -389,10 +394,11 @@ Update-SnoozeStatus
 function Update-BackupList {
     (C 'BackupList').Items.Clear()
     if (-not (Test-Path $paths.Backups)) { return }
+    $startupFolders = @(Get-HushStartupFolders -Scope 'allUsers')
     foreach ($f in (Get-ChildItem -Path $paths.Backups -Filter *.json -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
         try {
             $b = Read-HushJson -Path $f.FullName
-            $valid = Test-HushBackup -Backup $b -BackupFile $f.FullName
+            $valid = Test-HushBackup -Backup $b -BackupFile $f.FullName -StartupFolders $startupFolders
             if (-not $valid.Ok) { continue }
             $target = switch ($b.kind) {
                 'registryRun' { "$($b.keyPath)\$($b.valueName)" }
