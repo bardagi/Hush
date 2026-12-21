@@ -43,7 +43,7 @@ function Get-HushUrlBytes {
     $client = Get-HushHttpClient
     $resp = $client.GetAsync($Url).GetAwaiter().GetResult()
     if (-not $resp.IsSuccessStatusCode) { throw "HTTP $([int]$resp.StatusCode) fetching $Url" }
-    return $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    return , $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
 }
 
 try {
@@ -133,14 +133,17 @@ try {
         }
         $defUrl = "$base/$($entry.file)"
         try {
-            $defBytes = Get-HushUrlBytes -Url $defUrl
-            $hash = Get-HushSha256Hex -Bytes $defBytes
+            $cachedPath = Join-Path $activeRoot $entry.file
+            $defBytes = Get-HushVerifiedBytes -Path $cachedPath -Sha256 $entry.sha256
+            $reused = $null -ne $defBytes
+            if (-not $reused) { $defBytes = Get-HushUrlBytes -Url $defUrl }
+            $hash = if ($reused) { $entry.sha256.ToLowerInvariant() } else { Get-HushSha256Hex -Bytes $defBytes }
             if ($hash -ne $entry.sha256.ToLowerInvariant()) {
                 Write-HushLog -Level Warning -Component 'fetch' -Message "$($entry.name): SHA-256 mismatch (manifest=$($entry.sha256), got=$hash) — skipped."
                 $stageFailures.Add("$($entry.name): SHA-256 mismatch")
                 continue
             }
-            $def = [System.Text.Encoding]::UTF8.GetString($defBytes) | ConvertFrom-Json
+            $def = ConvertFrom-HushDefinitionBytes -Bytes $defBytes
 
             $valid = Test-HushDefinition -Def $def
             if (-not $valid.Ok) {
@@ -156,17 +159,15 @@ try {
             }
 
             # Anti-rollback vs cached copy.
-            $cachedPath = Join-Path $activeRoot $entry.file
-            if (Test-Path $cachedPath) {
+            if (-not $reused -and (Test-Path -LiteralPath $cachedPath)) {
                 try {
-                    $cached = Read-HushJson -Path $cachedPath
+                    $cached = ConvertFrom-HushDefinitionBytes -Bytes ([IO.File]::ReadAllBytes($cachedPath))
                     if ($cached -and ($def.definitionVersion -lt $cached.definitionVersion)) {
                         Write-HushLog -Level Warning -Component 'fetch' -Message "$($entry.name): rollback blocked (incoming v$($def.definitionVersion) < cached v$($cached.definitionVersion)) — skipped."
                         $stageFailures.Add("$($entry.name): rollback blocked")
                         continue
                     }
-                    if ($cached -and ($def.definitionVersion -eq $cached.definitionVersion) -and
-                        ((Get-HushFileSha256Hex -Path $cachedPath) -ne $entry.sha256.ToLowerInvariant())) {
+                    if ($cached -and ($def.definitionVersion -eq $cached.definitionVersion)) {
                         Write-HushLog -Level Warning -Component 'fetch' -Message "$($entry.name): same definitionVersion with different bytes — skipped. Bump definitionVersion for content changes."
                         $stageFailures.Add("$($entry.name): same-version content change")
                         continue

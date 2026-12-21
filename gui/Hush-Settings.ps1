@@ -39,63 +39,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
 $paths = Get-HushPaths
 
-# ----------------------------------------------------------------- helpers
-function Get-HushCatalog {
-    # Returns verified catalog definitions, or $null if missing/invalid.
-    try {
-        $config = Get-HushConfig
-        $catalog = Get-HushCatalogFiles
-        if (-not $catalog) { return $null }
-        $mb = [System.IO.File]::ReadAllBytes($catalog.Manifest)
-        $sb = [System.IO.File]::ReadAllBytes($catalog.ManifestSig)
-        if (-not (Test-HushSignature -Data $mb -Signature $sb -PublicKeyXml $config.publicKeyXml)) { return $null }
-        $manifest = [System.Text.Encoding]::UTF8.GetString($mb) | ConvertFrom-Json
-        $valid = Test-HushManifest -Manifest $manifest -AllowExpired
-        if (-not $valid.Ok) { return $null }
-        $definitions = @()
-        foreach ($entry in @($manifest.definitions)) {
-            $defPath = Join-Path $catalog.Root $entry.file
-            if (-not (Test-Path -LiteralPath $defPath)) { continue }
-            if ((Get-HushFileSha256Hex -Path $defPath) -ne $entry.sha256.ToLowerInvariant()) { continue }
-            $definition = Read-HushJson -Path $defPath
-            $definitionValid = Test-HushDefinition -Def $definition
-            if (-not $definitionValid.Ok) { continue }
-            if (-not (Test-HushManifestDefinitionMatch -Entry $entry -Definition $definition)) { continue }
-            $entry | Add-Member definition $definition -Force
-            $definitions += $entry
-        }
-        return $definitions
-    } catch { return $null }
-}
-
-function Start-HushTask([string]$Name, [string]$ScriptName, [string[]]$ScriptArgs) {
-    # Prefer the scheduled task (correct security context), then wait briefly for a real
-    # completion result so the GUI does not report success merely because a task was queued.
-    try {
-        if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) {
-            $requested = Get-Date
-            Start-ScheduledTask -TaskName $Name
-            for ($i = 0; $i -lt 60; $i++) {
-                Start-Sleep -Milliseconds 500
-                try {
-                    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Action] {}, 'Background')
-                } catch { }
-                $info = Get-ScheduledTaskInfo -TaskName $Name -ErrorAction SilentlyContinue
-                if (-not $info) { continue }
-                if ($info.LastRunTime -ge $requested -and $info.State -ne 'Running') {
-                    return [pscustomobject]@{ Status = 'Completed'; ExitCode = $info.LastTaskResult }
-                }
-            }
-            return [pscustomobject]@{ Status = 'TimedOut'; ExitCode = $null }
-        }
-    } catch { }
-    $script = Resolve-HushScript $ScriptName
-    if ($script) {
-        & $script @ScriptArgs | Out-Null
-        return [pscustomobject]@{ Status = 'Completed'; ExitCode = $LASTEXITCODE }
-    }
-    return [pscustomobject]@{ Status = 'Unavailable'; ExitCode = $null }
-}
+. (Join-Path $PSScriptRoot 'Hush.Operations.ps1')
 
 # ----------------------------------------------------------------- XAML
 [xml]$xaml = @'
@@ -113,6 +57,7 @@ function Start-HushTask([string]$Name, [string]$ScriptName, [string[]]$ScriptArg
     <Border x:Name="StaleBanner" DockPanel.Dock="Top" Background="#FEF3C7" Padding="12,8" Visibility="Collapsed">
       <TextBlock x:Name="StaleText" Foreground="#92400E" TextWrapping="Wrap"/>
     </Border>
+    <TextBlock x:Name="OperationStatus" DockPanel.Dock="Bottom" Margin="14,0,14,8" TextWrapping="Wrap" Visibility="Collapsed"/>
     <TabControl Margin="8" Background="White">
       <TabItem Header="Definitions">
         <DockPanel>
@@ -190,7 +135,7 @@ function Start-HushTask([string]$Name, [string]$ScriptName, [string[]]$ScriptArg
         <StackPanel Margin="14">
           <TextBlock x:Name="StLastFetch"   Margin="0,0,0,4"/>
           <TextBlock x:Name="StLastEnforce" Margin="0,0,0,4"/>
-          <TextBlock x:Name="StResult"      Margin="0,0,0,12" Foreground="#6B7280"/>
+          <TextBlock x:Name="StResult" TextWrapping="Wrap"      Margin="0,0,0,12" Foreground="#6B7280"/>
           <StackPanel Orientation="Horizontal">
             <Button x:Name="BtnFetchNow"   Content="Refresh definitions" Padding="12,6" Margin="0,0,8,0"/>
             <Button x:Name="BtnPreview"    Content="Preview now"          Padding="12,6" Margin="0,0,8,0"/>
@@ -208,20 +153,113 @@ $reader = New-Object System.Xml.XmlNodeReader $xaml
 $window = [Windows.Markup.XamlReader]::Load($reader)
 function C([string]$n) { $window.FindName($n) }
 
-# ----------------------------------------------------------------- populate Definitions
-$catalog = Get-HushCatalog
-$enabledDoc = Read-HushJson -Path $paths.Enabled
-$enabledSet = @(); if ($enabledDoc -and $enabledDoc.enabled) { $enabledSet = @($enabledDoc.enabled) }
+# PowerShell workers never access WPF objects. Only the dispatcher timer applies results.
+$script:pending = $null
+$timer = New-Object System.Windows.Threading.DispatcherTimer
+$timer.Interval = [timespan]::FromMilliseconds(150)
+function Set-HushBusy([string]$Message) {
+    foreach ($control in 'BtnFetchNow', 'BtnRunNow', 'BtnPreview', 'BtnDefSave', 'DefList', 'BtnBackupRestore') {
+        (C $control).IsEnabled = -not $Message
+    }
+    if (-not $Message -and -not $defCheckboxes.Count) { (C 'BtnDefSave').IsEnabled = $false }
+    (C 'OperationStatus').Text = $Message
+    (C 'OperationStatus').Visibility = if ($Message) { 'Visible' } else { 'Collapsed' }
+}
 
+function Start-HushOperation([string]$Operation, [string]$Message, $Request) {
+    if ($script:pending) { return }
+    $worker = [powershell]::Create()
+    try {
+        $code = {
+            param($Common, $Helpers, $Operation, $Request, $Enforcer)
+            . $Common
+            . $Helpers
+            Invoke-HushSettingsOperation -Operation $Operation -Request $Request -Enforcer $Enforcer
+        }
+        [void]$worker.AddScript($code.ToString()).AddArgument((Resolve-HushScript 'Hush.Common.ps1')).AddArgument(
+            (Join-Path $PSScriptRoot 'Hush.Operations.ps1')).AddArgument($Operation).AddArgument($Request).AddArgument(
+            (Resolve-HushScript 'Invoke-Hush.ps1'))
+        Set-HushBusy $Message
+        $handle = $worker.BeginInvoke()
+        $script:pending = [pscustomobject]@{ Worker = $worker; Handle = $handle; Operation = $Operation; Request = $Request }
+        $timer.Start()
+    } catch {
+        $worker.Dispose()
+        Set-HushBusy ''
+        [System.Windows.MessageBox]::Show($_.Exception.Message, 'Hush') | Out-Null
+    }
+}
+
+$timer.Add_Tick({
+        $job = $script:pending
+        if (-not $job -or -not $job.Handle.IsCompleted) { return }
+        $timer.Stop()
+        try {
+            $output = @($job.Worker.EndInvoke($job.Handle))
+            $title = 'Hush'
+            $message = switch ($job.Operation) {
+                'Preview' {
+                    $title = 'Hush — preview'
+                    if ($output.Count) {
+                        ($output | ForEach-Object { "$($_.Type)  $($_.Target)  [$($_.Status)] $($_.Detail)" }) -join [Environment]::NewLine
+                    } else { 'Nothing would be changed.' }
+                }
+                'Fetch' {
+                    Update-HushDefinitions -Catalog $output
+                    'Definitions refreshed. Review your selections on the Definitions tab.'
+                }
+                'Enforce' { Update-BackupList; 'Enforcement completed. See Status for the result.' }
+                'Save' { $script:enabledDoc = $job.Request.Selection; 'Selections saved.' }
+                'Restore' { 'Restored. An enabled definition may remove this entry again.' }
+            }
+            [System.Windows.MessageBox]::Show($message, $title) | Out-Null
+        } catch {
+            [System.Windows.MessageBox]::Show($_.Exception.GetBaseException().Message, "Hush — $($job.Operation) failed") | Out-Null
+        } finally {
+            $job.Worker.Dispose()
+            $script:pending = $null
+            Set-HushBusy ''
+            Update-StatusTab
+        }
+    })
+$window.Add_Closing({
+        if ($script:pending) {
+            $_.Cancel = $true
+            (C 'OperationStatus').Text = 'Please wait for the current operation to finish before closing Settings.'
+        }
+    })
+
+function Start-HushPreview([string]$Name) {
+    $ids = @($optionalCheckboxes.Keys | Where-Object {
+            $_ -like "$Name|*" -and $optionalCheckboxes[$_].IsChecked
+        } | ForEach-Object { ($_ -split '\|', 2)[1] })
+    Start-HushOperation 'Preview' 'Checking what would change…' ([pscustomobject]@{ Name = $Name; Ids = $ids })
+}
+
+# ----------------------------------------------------------------- populate Definitions
+$enabledDoc = Read-HushJson -Path $paths.Enabled
 $defCheckboxes = @{}
 $optionalCheckboxes = @{}
-if (-not $catalog) {
-    (C 'DefStatus').Text = 'No verified catalog cached yet — use Status > Refresh definitions.'
-} else {
+function Update-HushDefinitions {
+    param([object[]]$Catalog)
+    # Preserve unsaved choices for matching IDs when a new catalog arrives.
+    $oldDefs = $defCheckboxes
+    $oldOptional = $optionalCheckboxes
+    $script:defCheckboxes = @{}
+    $script:optionalCheckboxes = @{}
+    (C 'DefList').Children.Clear()
+    (C 'BtnDefSave').IsEnabled = [bool]$Catalog
+    (C 'DefStatus').Text = ''
+    if (-not $Catalog) {
+        (C 'DefStatus').Text = 'No verified catalog yet. Use Status > Refresh definitions.'
+        return
+    }
+    $enabledSet = @()
+    if ($enabledDoc -and $enabledDoc.enabled) { $enabledSet = @($enabledDoc.enabled) }
     foreach ($d in $catalog) {
         $cb = New-Object System.Windows.Controls.CheckBox
         $cb.Margin = '0,6,0,6'
-        $cb.IsChecked = ($enabledSet -contains $d.name)
+        $cb.IsChecked = if ($oldDefs.ContainsKey($d.name)) { $oldDefs[$d.name].IsChecked } else { $enabledSet -contains $d.name }
         $sp = New-Object System.Windows.Controls.StackPanel
         $t1 = New-Object System.Windows.Controls.TextBlock
         $t1.Text = "$($d.displayName) — $($d.description)"; $t1.FontWeight = 'SemiBold'
@@ -233,12 +271,15 @@ if (-not $catalog) {
             $optionalId = [string]$action.id
             $optionalBox = New-Object System.Windows.Controls.CheckBox
             $optionalBox.Margin = '18,3,0,0'
-            $optionalBox.Content = "Optional: $($action.comment) [$optionalId]"
+            $label = if (Test-HushProp $action 'comment') { $action.comment } else { $action.type }
+            $optionalBox.Content = "Optional: $label [$optionalId]"
             $selectedOptional = if ($enabledDoc -and (Test-HushProp $enabledDoc 'optionalActions') -and
                 (Test-HushProp $enabledDoc.optionalActions $d.name)) {
                 @($enabledDoc.optionalActions.$($d.name)) -contains $optionalId
             } else { $false }
-            $optionalBox.IsChecked = $selectedOptional
+            $optionalBox.IsChecked = if ($oldOptional.ContainsKey("$($d.name)|$optionalId")) {
+                $oldOptional["$($d.name)|$optionalId"].IsChecked
+            } else { $selectedOptional }
             $optionalCheckboxes["$($d.name)|$optionalId"] = $optionalBox
             [void]$sp.Children.Add($optionalBox)
         }
@@ -246,22 +287,18 @@ if (-not $catalog) {
         $previewButton.Content = 'Preview this definition'
         $previewButton.Padding = '8,3'
         $previewButton.Margin = '18,6,0,0'
-        $previewName = [string]$d.name
-        $previewButton.Add_Click({
-                $ids = @($optionalCheckboxes.Keys | Where-Object {
-                        $_ -like "$previewName|*" -and $optionalCheckboxes[$_].IsChecked
-                    } | ForEach-Object { ($_ -split '\|', 2)[1] })
-                $previewScript = Resolve-HushScript 'Invoke-Hush.ps1'
-                $previewResult = @(& $previewScript -Preview -PreviewDefinition $previewName -PreviewOptionalActions $ids)
-                $previewLines = @($previewResult | ForEach-Object { "$($_.Type)  $($_.Target)  [$($_.Status)] $($_.Detail)" })
-                $previewText = if ($previewLines.Count) { [string]::Join("`r`n", $previewLines) } else { 'Nothing would be changed.' }
-                [System.Windows.MessageBox]::Show($previewText, "Hush — $previewName preview") | Out-Null
-            }.GetNewClosure())
+        $previewButton.Tag = [string]$d.name
+        $previewButton.Add_Click({ Start-HushPreview -Name $this.Tag })
         [void]$sp.Children.Add($previewButton)
         $cb.Content = $sp
         [void](C 'DefList').Children.Add($cb)
         $defCheckboxes[$d.name] = $cb
     }
+}
+
+try { Update-HushDefinitions -Catalog @(Get-HushCatalog) } catch {
+    (C 'BtnDefSave').IsEnabled = $false
+    (C 'DefStatus').Text = 'Catalog unavailable. Use Status > Refresh definitions.'
 }
 
 (C 'BtnDefSave').Add_Click({
@@ -273,49 +310,14 @@ if (-not $catalog) {
             if (-not $optional.Contains($parts[0])) { $optional[$parts[0]] = @() }
             $optional[$parts[0]] += $parts[1]
         }
-        $oldEnabled = if ($enabledDoc -and $enabledDoc.enabled) { @($enabledDoc.enabled) } else { @() }
-        $removedDefinitions = @($oldEnabled | Where-Object { $sel -notcontains $_ })
-        $removedOptional = @()
-        if ($enabledDoc -and (Test-HushProp $enabledDoc 'optionalActions') -and $enabledDoc.optionalActions) {
-            foreach ($definitionName in @($enabledDoc.optionalActions.PSObject.Properties.Name)) {
-                if ($removedDefinitions -contains $definitionName) { continue }
-                $oldIds = @($enabledDoc.optionalActions.$definitionName)
-                $newIds = if ($optional.Contains($definitionName)) { @($optional[$definitionName]) } else { @() }
-                foreach ($oldId in $oldIds) {
-                    if ($newIds -notcontains $oldId) {
-                        $removedOptional += [pscustomobject]@{ DefinitionName = $definitionName; ActionId = [string]$oldId }
-                    }
-                }
-            }
-        }
-        if ($removedDefinitions.Count -gt 0 -or $removedOptional.Count -gt 0) {
+        $selection = [pscustomobject]@{ enabled = $sel; optionalActions = [pscustomobject]$optional }
+        if (@(Get-HushRemovedSelection -Previous $enabledDoc -Selection $selection).Count) {
             $confirm = [System.Windows.MessageBox]::Show(
                 'Disabling selections will restore Hush-managed reversible changes. Continue?',
                 'Hush — restore changes', 'YesNo', 'Warning')
             if ($confirm -ne 'Yes') { return }
-            $rollbackScript = Resolve-HushScript 'Invoke-Hush.ps1'
-            foreach ($definitionName in $removedDefinitions) {
-                & $rollbackScript -RollbackDefinition $definitionName | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                    [System.Windows.MessageBox]::Show("Could not restore '$definitionName'. Selections were not changed.", 'Hush') | Out-Null
-                    return
-                }
-            }
-            foreach ($removedAction in $removedOptional) {
-                & $rollbackScript -RollbackDefinition $removedAction.DefinitionName -RollbackActionIds $removedAction.ActionId | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                    [System.Windows.MessageBox]::Show("Could not restore optional action '$($removedAction.ActionId)'. Selections were not changed.", 'Hush') | Out-Null
-                    return
-                }
-            }
         }
-        $updatedEnabledDoc = [pscustomobject]@{
-            enabled         = $sel
-            optionalActions = [pscustomobject]$optional
-        }
-        Write-HushJsonAtomic -Path $paths.Enabled -Object $updatedEnabledDoc
-        $script:enabledDoc = $updatedEnabledDoc
-        [System.Windows.MessageBox]::Show("Saved selections. Preview a definition before running enforcement.", 'Hush') | Out-Null
+        Start-HushOperation 'Save' 'Saving selections…' ([pscustomobject]@{ Previous = $enabledDoc; Selection = $selection })
     })
 
 # ----------------------------------------------------------------- Exclusions
@@ -417,8 +419,7 @@ function Update-BackupList {
 (C 'BtnBackupRestore').Add_Click({
         $sel = (C 'BackupList').SelectedItem
         if (-not $sel) { return }
-        try { Restore-HushBackup -BackupFile $sel.Tag; [System.Windows.MessageBox]::Show('Restored.', 'Hush') | Out-Null }
-        catch { [System.Windows.MessageBox]::Show("Restore failed: $($_.Exception.Message)", 'Hush') | Out-Null }
+        Start-HushOperation 'Restore' 'Restoring backup…' $sel.Tag
     })
 Update-BackupList
 
@@ -446,29 +447,9 @@ function Update-StatusTab {
         (C 'StaleBanner').Visibility = 'Visible'
     } else { (C 'StaleBanner').Visibility = 'Collapsed' }
 }
-(C 'BtnFetchNow').Add_Click({
-        $run = Start-HushTask -Name 'Hush-Fetch' -ScriptName 'Update-HushDefinitions.ps1'
-        $message = if ($run.Status -eq 'Completed' -and $run.ExitCode -eq 0) { 'Definitions refreshed successfully.' }
-        elseif ($run.Status -eq 'TimedOut') { 'Refresh is still running. Refresh this tab later.' }
-        else { "Refresh failed or was unavailable (status=$($run.Status), exit=$($run.ExitCode))." }
-        [System.Windows.MessageBox]::Show($message, 'Hush') | Out-Null
-        Update-StatusTab
-    })
-(C 'BtnPreview').Add_Click({
-        $script = Resolve-HushScript 'Invoke-Hush.ps1'
-        $res = & $script -Preview
-        $lines = @($res | ForEach-Object { "$($_.Type)  $($_.Target)  [$($_.Status)] $($_.Detail)" })
-        $text = if ($lines.Count) { [string]::Join("`r`n", $lines) } else { 'Nothing would be changed.' }
-        [System.Windows.MessageBox]::Show($text, 'Hush — preview') | Out-Null
-    })
-(C 'BtnRunNow').Add_Click({
-        $run = Start-HushTask -Name 'Hush-Enforce' -ScriptName 'Invoke-Hush.ps1'
-        $message = if ($run.Status -eq 'Completed' -and $run.ExitCode -eq 0) { 'Enforcement completed successfully.' }
-        elseif ($run.Status -eq 'TimedOut') { 'Enforcement is still running. Refresh this tab later.' }
-        else { "Enforcement failed or was unavailable (status=$($run.Status), exit=$($run.ExitCode))." }
-        [System.Windows.MessageBox]::Show($message, 'Hush') | Out-Null
-        Update-StatusTab
-    })
+(C 'BtnFetchNow').Add_Click({ Start-HushOperation 'Fetch' 'Refreshing definitions…' })
+(C 'BtnPreview').Add_Click({ Start-HushPreview })
+(C 'BtnRunNow').Add_Click({ Start-HushOperation 'Enforce' 'Running enforcement…' })
 Update-StatusTab
 
 [void]$window.ShowDialog()

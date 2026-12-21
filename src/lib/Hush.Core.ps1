@@ -105,7 +105,7 @@ function Write-HushJsonAtomic {
 function Get-HushConfig { Read-HushJson -Path (Get-HushPaths).Config }
 
 function Get-HushPreferences {
-    $paths = Get-HushPaths
+    param($Paths = (Get-HushPaths))
     $preferences = Read-HushJson -Path $paths.Preferences
     if ($preferences) { return $preferences }
 
@@ -114,9 +114,9 @@ function Get-HushPreferences {
     $legacy = Read-HushJson -Path $paths.State
     $preferences = [pscustomobject]@{
         snoozeUntil = if ($legacy -and (Test-HushProp $legacy 'snoozeUntil')) { $legacy.snoozeUntil } else { $null }
-        quietHours  = if ($legacy -and (Test-HushProp $legacy 'quietHours')) { @($legacy.quietHours) } else { @() }
+        quietHours  = @(if ($legacy -and (Test-HushProp $legacy 'quietHours')) { $legacy.quietHours })
     }
-    try { Write-HushJsonAtomic -Path $paths.Preferences -Object $preferences } catch { }
+    Write-HushJsonAtomic -Path $paths.Preferences -Object $preferences
     return $preferences
 }
 
@@ -151,6 +151,20 @@ function Get-HushSha256Hex {
 function Get-HushFileSha256Hex {
     param([Parameter(Mandatory)][string]$Path)
     Get-HushSha256Hex -Bytes ([System.IO.File]::ReadAllBytes($Path))
+}
+
+function Get-HushVerifiedBytes {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Sha256)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -and (Get-HushSha256Hex -Bytes $bytes) -eq $Sha256) { return , $bytes }
+    return $null
+}
+
+function ConvertFrom-HushDefinitionBytes {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    # Accept the same optional UTF-8 BOM as the offline signing tool.
+    [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
 }
 
 function Test-HushSignature {

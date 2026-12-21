@@ -235,7 +235,7 @@ policy value; quality gate passes 73/73.
 **Evidence:** The original 57-test suite lacked installer ACL, optional selection, rollback,
 operation status, and snapshot interruption coverage.
 
-**Implementation completed:** The suite now has 70 tests covering those focused paths, plus
+**Implementation completed:** The original review added tests covering those focused paths, plus
 schema/docs updates and PowerShell 7/5.1 compatibility checks.
 
 **Verification:** `.\tools\Invoke-Quality.ps1 -Fix` passes 73/73 under PowerShell 7 with
@@ -245,6 +245,27 @@ PSScriptAnalyzer/JSON checks; Windows PowerShell 5.1 Pester passes 73/73.
 standard-user-write assertion, GUI automation, and multi-process concurrency stress test have
 not been run in this worktree. Keep this finding `Deferred` until that harness is executed.
 
+## December 2026 follow-up
+
+The process action now builds a single index, checks every resolved name against
+exclusions and handles each PID once. Failed window enumeration skips background-only
+termination. Catalog readers parse the verified bytes, reject missing dates and reuse
+unchanged definition files.
+
+Autostart recovery records a pending change before mutation, preserves the first backup
+across runs and isolates same-name Startup files. Settings serializes rollback and
+selection writes with enforcement. Upgrade migrates legacy preferences. Uninstall
+disables both tasks and waits for running instances before rollback.
+
+Settings runs long operations in a worker and checks new operation IDs for scheduled
+runs. Refresh rebuilds the definition list while retaining matching selections.
+The first save supports empty optional selections. Preview errors are displayed.
+
+Local verification passed 98 Pester tests on each PowerShell runtime and 2,000
+generated PID parser cases. Separate checks used an offscreen WPF window, simulated
+catalog downloads and simulated uninstall tasks. F-011 remains deferred for elevated
+installation, effective ACLs, cross-session behavior and concurrent live runs.
+
 ## Change log
 
 | Date | Change |
@@ -253,3 +274,4 @@ not been run in this worktree. Keep this finding `Deferred` until that harness i
 | 2026-08-12 | Implemented installer ACL/reparse preflight, explicit optional action IDs, reversible journal/rollback, immutable catalog snapshots, separated preferences/runtime state, operation status, guardrails, HKCU rejection, and synchronized documentation. |
 | 2026-08-12 | Added focused regression coverage; PowerShell 7 quality gate and Windows PowerShell 5.1 Pester both pass 73/73. |
 | 2026-08-12 | Split the runtime library into ordered modules, added a catalog-only loader, moved policy files to test fixtures, and added the pinned definitions-repository bootstrap path. |
+| 2026-12-21 | Addressed process, recovery, catalog, installation and Settings regressions and added 20 tests. |

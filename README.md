@@ -40,7 +40,8 @@ ones apply to which machine, and Hush takes it from there.
   it touch anything.
 - **One catalog, many machines.** Definitions live in a signed, public
   GitHub repo. Update the catalog once; every machine picks up the change
-  on its next scheduled check (every 15 minutes, by default).
+  on its next scheduled check (every 15 minutes, by default). Hush reuses
+  local definitions whose bytes match the new signed manifest.
 - **Safe to run as SYSTEM.** No arbitrary code execution, a signed and
   pinned catalog, non-overridable guardrails around critical OS processes
   and services, and fail-closed behavior the moment anything looks wrong.
@@ -208,6 +209,11 @@ the features above live: choose which definitions to enforce, set
 exclusions, snooze or set quiet hours, restore a backup, or preview/run a
 definition right now.
 
+Refresh definitions and Run now require their installed scheduled tasks.
+Settings waits for a new operation result in the background. A successful
+refresh updates the Definitions tab and keeps unsaved choices for matching
+definition and action IDs. A failed preview reports an error.
+
 `-PublicKeyPath` / `-PublicKeyXml` accept **more than one** key — pass
 several to pin multiple public keys at once (see rotation below).
 
@@ -272,8 +278,14 @@ locations and currently loaded user hives/profiles only.
 .\install\Uninstall-Hush.ps1 -RemoveData # restore, then delete C:\ProgramData\Hush
 ```
 
-Uninstall restores every pending reversible journal entry first. If any restore
-fails, removal aborts and the installation is preserved for recovery.
+Uninstall pauses the Hush tasks and waits for running instances to finish
+before restoring pending reversible changes. If rollback fails, uninstall
+keeps the data and attempts to re-enable only tasks it paused.
+
+The journal keeps the original backup through repeated enforcement. Earlier
+versions could replace a task's original state or overwrite same-named
+Startup files. Upgrading cannot reconstruct data that was already overwritten.
+Review older backups before restoring affected entries.
 
 ## Testing locally (no install)
 

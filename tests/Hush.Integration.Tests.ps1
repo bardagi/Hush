@@ -14,6 +14,7 @@
 
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\src\Hush.Common.ps1')
+    . (Join-Path $PSScriptRoot '..\gui\Hush.Operations.ps1')
     # Hush.Common turns StrictMode on; relax it for the TEST HARNESS only so capturing the
     # output of the enforcer (which ends with `exit`) is robust. The enforcer still runs under
     # its own StrictMode when invoked below, so product behaviour is unchanged.
@@ -112,6 +113,17 @@ Describe 'Enforcer (Preview) over a signed cache' {
     It 'previews the actions of a valid signed catalog' {
         $res = Invoke-TestEnforcer
         ($res | Where-Object { $_.Type -eq 'setRegistryValue' }).Status | Should -Be 'Preview'
+    }
+    It 'loads the verified definitions for Settings and returns a successful preview' {
+        @(Get-HushCatalog)[0].definition.name | Should -Be 'test-reg'
+        $request = [pscustomobject]@{ Name = 'test-reg'; Ids = @() }
+        $result = Invoke-HushSettingsOperation -Operation Preview -Enforcer $script:Enforcer -Request $request
+        $result.Status | Should -Be 'Preview'
+    }
+    It 'reports a refused preview instead of an empty plan' {
+        Set-TestState @{ catalogVersion = 99 }
+        $request = [pscustomobject]@{ Name = ''; Ids = @() }
+        { Invoke-HushSettingsOperation -Operation Preview -Enforcer $script:Enforcer -Request $request } | Should -Throw '*rollback blocked*'
     }
     It 'refuses a tampered manifest signature' {
         $sig = Join-Path $script:Root 'cache\manifest.json.sig'
