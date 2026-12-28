@@ -25,7 +25,7 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (audit all outbound network calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run actionlint
-        uses: reviewdog/action-actionlint@baca625080939c679f32b67cc19d618524b0adc2 # v1.85.2
+        uses: reviewdog/action-actionlint@d45c560fb3782db3d1dfa463ee1922f9ece3efa5 # v1.85.3
         with:
           reporter: local
           fail_level: error
